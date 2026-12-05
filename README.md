@@ -1,5 +1,7 @@
 # triageon
 
+**Live:** https://triageon.harshnchandak.workers.dev
+
 An on-call triage agent on Cloudflare. You paste what you are seeing into a chat
 box; it opens an incident, works the triage as a sequence of durable steps, and
 **stops and waits for a human** before it publishes anything. It remembers the
@@ -123,6 +125,31 @@ Errors are always `{"error":{"code":"…","message":"…"}}`.
 
 ---
 
+## Verified on the deployed app
+
+Not just locally. Against https://triageon.harshnchandak.workers.dev, in a
+browser:
+
+- A report classified by real Llama 3.3 as "Checkout API 502s and latency",
+  sev2, with the hypothesis correctly naming deploy `4f1c9ab` from the signals.
+- The workflow parking at `await-approval` — status `awaiting_approval`, step 6
+  pending — and resuming through `publish` only after Approve was clicked.
+- Reject, with a reason, leaving step 6 unrun and nothing published.
+- **Recall working across incidents:** a second, similar report showed
+  `Recalled 1: Checkout API 502s and latency [sev2]` in the console, and its
+  hypothesis was written with that incident in the prompt.
+- An unrelated report (a webhook consumer backlog) correctly selecting a
+  different signal bundle and getting a different diagnosis, which is how the
+  bundle-selection bug below was found.
+
+Two bugs only the deployed app could show, both now fixed and covered by tests:
+the Workers AI response shape described at the end of this file, and
+`collect-signals` taking the *first* signal bundle that shared any word with
+the report rather than the best-matching one — so a payments-webhook backlog
+matched the checkout bundle on the single word "payment" and the triage
+confidently blamed a checkout deploy. Every bundle matched something, so
+nothing was empty and no test failed.
+
 ## What is stubbed, and what is not
 
 **`collect-signals` reads a seeded fixture, not a live signal source.** There is no
@@ -230,6 +257,16 @@ written:
   plus `waitForApproval()`, `reportProgress()` and `WorkflowRejectedError`. The
   human-approval gate is a first-class SDK feature; none of the documentation
   pages showed it.
+- **`AI.run()` does not return `response` as a string when the model emits
+  JSON.** The docs show `response: string`; in practice the binding parses the
+  model's JSON first, so `response` arrives as an *object* and a
+  `typeof === "string"` check silently rejects it. Every triage on the first
+  deploy failed with "returned no text; got object" while the whole suite was
+  green, because a scripted test model can only ever return a string. The seam
+  now reads `choices[0].message.content` first (the binding answers with an
+  OpenAI-shaped chat completion), falls back to `response` as a string, and
+  re-serialises it when it is an object. `tests/llm.test.ts` covers all four
+  shapes.
 - `@cloudflare/vitest-pool-workers` has been renamed to
   `@cloudflare/vitest-plugin` and no longer receives updates. The new package is
   a Vite plugin (`cloudflareTest`), not a config wrapper, and it pins the

@@ -445,6 +445,50 @@ describe("extractRecallKeywords", () => {
   });
 });
 
+describe("workersAiModel reads the shapes the live binding actually returns", () => {
+  // These four cases are not hypothetical. The deployed app failed every triage
+  // with "returned no text; got object" while this suite was green, because a
+  // scripted model can only return a string and the real binding does not.
+  const fakeAi = (result: unknown) =>
+    ({ run: async () => result }) as unknown as Ai;
+
+  const complete = (result: unknown) =>
+    workersAiModel(fakeAi(result)).complete({ system: "s", user: "u" });
+
+  it("reads an OpenAI-shaped completion from choices[0].message.content", async () => {
+    await expect(
+      complete({
+        choices: [{ message: { role: "assistant", content: "hello" }, finish_reason: "stop" }],
+        response: null
+      })
+    ).resolves.toEqual({ text: "hello" });
+  });
+
+  it("reads the documented response string", async () => {
+    await expect(complete({ response: "hello" })).resolves.toEqual({ text: "hello" });
+  });
+
+  it("re-serialises response when the binding has already parsed the model's JSON", async () => {
+    // The actual production failure: `response` is an object, not a string.
+    await expect(
+      complete({ response: { title: "Checkout API 502s", severity: "sev2" } })
+    ).resolves.toEqual({ text: '{"title":"Checkout API 502s","severity":"sev2"}' });
+  });
+
+  it("prefers message.content over a parsed response object", async () => {
+    await expect(
+      complete({
+        choices: [{ message: { content: '{"title":"from content","severity":"sev1"}' } }],
+        response: { title: "from response", severity: "sev3" }
+      })
+    ).resolves.toEqual({ text: '{"title":"from content","severity":"sev1"}' });
+  });
+
+  it("still fails loudly when there is genuinely no text", async () => {
+    await expect(complete({ choices: [], response: null })).rejects.toThrow(/no text/i);
+  });
+});
+
 describe("normalizeKeywords", () => {
   it("folds spaces and underscores to hyphens and strips punctuation", () => {
     expect(normalizeKeywords(["Connection_Pool", "eu-west-1!", '"timeout"'])).toBe(

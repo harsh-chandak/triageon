@@ -72,9 +72,35 @@ type ChatRun = (
  */
 const textOf = (out: unknown): string | null => {
   if (typeof out === "string") return out;
-  if (typeof out === "object" && out !== null) {
-    const response = (out as { response?: unknown }).response;
-    if (typeof response === "string") return response;
+  if (typeof out !== "object" || out === null) return null;
+  const o = out as Record<string, unknown>;
+
+  // Workers AI answers with an OpenAI-shaped chat completion, so the text the
+  // model actually produced is here. Preferred over `response` because it is
+  // always the raw string, whatever the content happens to look like.
+  const choices = o.choices;
+  if (Array.isArray(choices)) {
+    const message = (choices[0] as { message?: { content?: unknown } } | undefined)?.message;
+    if (typeof message?.content === "string" && message.content !== "") return message.content;
+  }
+
+  const response = o.response;
+  if (typeof response === "string") return response;
+
+  // The documented shape is `response: string`, and that is not what arrives
+  // when the model emits valid JSON: the binding parses it first, so `response`
+  // is an object. Found by probing the live binding after every triage failed
+  // with "returned no text; got object" while the suite was green, because the
+  // scripted model in the tests could only ever return a string.
+  //
+  // Re-serialising is right rather than lucky: every caller of this seam parses
+  // the text as JSON anyway, so handing back the JSON it expected loses nothing.
+  if (typeof response === "object" && response !== null) {
+    try {
+      return JSON.stringify(response);
+    } catch {
+      return null;
+    }
   }
   return null;
 };

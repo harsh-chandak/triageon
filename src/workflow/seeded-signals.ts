@@ -145,6 +145,49 @@ export const SEEDED_SIGNAL_BUNDLES: readonly SeededSignalBundle[] = [
     ]
   },
   {
+    // Added after a live run: an asynchronous backlog is one of the commonest
+    // on-call reports and the fixture had no shape for it, so those reports
+    // landed on whichever bundle shared a word with them.
+    id: "queue-backlog",
+    match: [
+      "queue",
+      "consumer",
+      "lag",
+      "backlog",
+      "webhook",
+      "kafka",
+      "sqs",
+      "pubsub",
+      "retry",
+      "offset",
+      "partition",
+      "behind"
+    ],
+    signals: [
+      {
+        source: "sample:queue-depth",
+        summary:
+          "payments-webhook consumer group lag 41m and rising, 182k messages behind on us-east-1",
+        severityHint: "sev2",
+        ageMinutes: 3
+      },
+      {
+        source: "sample:consumer-health",
+        summary:
+          "2 of 6 payments-webhook consumers heartbeating; 4 left the group after repeated rebalances",
+        severityHint: "sev1",
+        ageMinutes: 7
+      },
+      {
+        source: "sample:retries",
+        summary:
+          "retry queue depth up 9x in 20m, oldest message 43m old and approaching the 60m TTL",
+        severityHint: "sev2",
+        ageMinutes: 5
+      }
+    ]
+  },
+  {
     id: "auth-failures",
     match: ["login", "auth", "sign in", "signin", "token", "session", "oauth"],
     signals: [
@@ -201,14 +244,34 @@ export type CollectedSignals = {
   signals: SeededSignal[];
 };
 
-/** The first bundle the report hits, or the fallback. Pure and case-insensitive. */
+/**
+ * The bundle the report matches BEST, or the fallback. Pure, case-insensitive.
+ *
+ * Scored rather than first-hit. First-hit looked equivalent and was not: a
+ * report reading "payments webhook consumer is lagging, retry queue growing"
+ * hit `checkout-5xx` on the single word "payment" because that bundle is
+ * declared first, and the triage then confidently blamed a checkout deploy for
+ * a queue backlog. Seen in a live run, not in a test - every bundle matched
+ * something, so nothing was empty and nothing failed.
+ *
+ * Counting distinct needles makes the obviously-right bundle win on weight
+ * instead of on declaration order, and leaves a genuinely unmatched report to
+ * the fallback, which says plainly that nothing matched.
+ */
 export const selectBundle = (report: string): SeededSignalBundle => {
   const haystack = report.toLowerCase();
-  return (
-    SEEDED_SIGNAL_BUNDLES.find((bundle) =>
-      bundle.match.some((needle) => haystack.includes(needle))
-    ) ?? SEEDED_FALLBACK_BUNDLE
-  );
+  let best: SeededSignalBundle | undefined;
+  let bestScore = 0;
+
+  for (const bundle of SEEDED_SIGNAL_BUNDLES) {
+    const score = bundle.match.filter((needle) => haystack.includes(needle)).length;
+    // Strictly greater, so a tie keeps declaration order.
+    if (score > bestScore) {
+      best = bundle;
+      bestScore = score;
+    }
+  }
+  return best ?? SEEDED_FALLBACK_BUNDLE;
 };
 
 /**

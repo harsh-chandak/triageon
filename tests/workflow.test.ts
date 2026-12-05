@@ -27,7 +27,7 @@ import type { WorkflowInstanceIntrospector } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { WORKFLOW_STEPS } from "../src/shared/types.js";
 import type { Severity } from "../src/shared/types.js";
-import { SEEDED_SIGNAL_NOTE, collectSeededSignals } from "../src/workflow/seeded-signals.js";
+import { SEEDED_SIGNAL_NOTE, collectSeededSignals, selectBundle } from "../src/workflow/seeded-signals.js";
 import type { Diagnosis, PublishedUpdate } from "../src/workflow/triage-workflow.js";
 
 // ---------------------------------------------------------------------------
@@ -196,41 +196,41 @@ const drive = async (
 describe("TriageWorkflow: the approval gate", () => {
   it("parks at await-approval, and an approve event carries the draft through publish", () =>
     drive("approve", async ({ id, instance }) => {
-    await stubSteps(instance);
+      await stubSteps(instance);
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
 
-    // The whole reason this unit is a Workflow: the instance stops with the
-    // first four steps done and stays stopped, holding a half-finished piece
-    // of work across a wait no request could survive.
-    for (const step of ["collect-signals", "recall-similar", "draft-hypothesis", "draft-update"]) {
-      expect(await stepRan(instance, step), `${step} should have run before the gate`).toBe(true);
-    }
-    await expectParkedAtApproval(instance);
+      // The whole reason this unit is a Workflow: the instance stops with the
+      // first four steps done and stays stopped, holding a half-finished piece
+      // of work across a wait no request could survive.
+      for (const step of ["collect-signals", "recall-similar", "draft-hypothesis", "draft-update"]) {
+        expect(await stepRan(instance, step), `${step} should have run before the gate`).toBe(true);
+      }
+      await expectParkedAtApproval(instance);
 
-    await decide(instance, { approved: true, reason: "checked the rollback plan" });
+      await decide(instance, { approved: true, reason: "checked the rollback plan" });
 
-    await instance.waitForStatus("complete");
-    const published = (await instance.getOutput()) as PublishedUpdate;
+      await instance.waitForStatus("complete");
+      const published = (await instance.getOutput()) as PublishedUpdate;
 
-    // The approved text is published verbatim. If `publish` re-derived the
-    // update instead of replaying the cached draft, this is the assertion that
-    // would catch it.
-    expect(published.update).toBe(DRAFT);
-    expect(published.incidentId).toBe(INCIDENT_ID);
-    expect(published.title).toBe(DIAGNOSIS.title);
-    expect(published.severity).toBe(DIAGNOSIS.severity);
-    expect(published.hypothesis).toBe(DIAGNOSIS.hypothesis);
-    expect(published.publishedAt).toBeGreaterThan(0);
+      // The approved text is published verbatim. If `publish` re-derived the
+      // update instead of replaying the cached draft, this is the assertion that
+      // would catch it.
+      expect(published.update).toBe(DRAFT);
+      expect(published.incidentId).toBe(INCIDENT_ID);
+      expect(published.title).toBe(DIAGNOSIS.title);
+      expect(published.severity).toBe(DIAGNOSIS.severity);
+      expect(published.hypothesis).toBe(DIAGNOSIS.hypothesis);
+      expect(published.publishedAt).toBeGreaterThan(0);
 
-    // `collect-signals` ran for real and `publish` ran for real, with the human
-    // gate between them. `signalBundleId` is the proof a value *computed* in
-    // step one survived the park and arrived in step six: unlike
-    // `signalProvenance`, which is a constant and so would survive being
-    // hardcoded in `publish`, the bundle id depends on the report.
-    expect(published.signalProvenance).toBe("seeded-fixture");
-    expect(published.signalBundleId).toBe("checkout-5xx");
-    expect(published.signalBundleId).toBe(collectSeededSignals(REPORT, 0).bundleId);
+      // `collect-signals` ran for real and `publish` ran for real, with the human
+      // gate between them. `signalBundleId` is the proof a value *computed* in
+      // step one survived the park and arrived in step six: unlike
+      // `signalProvenance`, which is a constant and so would survive being
+      // hardcoded in `publish`, the bundle id depends on the report.
+      expect(published.signalProvenance).toBe("seeded-fixture");
+      expect(published.signalBundleId).toBe("checkout-5xx");
+      expect(published.signalBundleId).toBe(collectSeededSignals(REPORT, 0).bundleId);
     }),
     TEST_TIMEOUT
   );
@@ -258,39 +258,39 @@ describe("TriageWorkflow: the approval gate", () => {
 
   it("surfaces a reject as a WorkflowRejectedError naming the reason", () =>
     drive("reject", async ({ id, instance }) => {
-    await stubSteps(instance);
+      await stubSteps(instance);
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
-    await expectParkedAtApproval(instance);
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await expectParkedAtApproval(instance);
 
-    await decide(instance, { approved: false, reason: "names the vendor, rewrite it" });
+      await decide(instance, { approved: false, reason: "names the vendor, rewrite it" });
 
-    // A rejection must reach the runtime as a failure. The agent has already
-    // recorded `rejected` from the decision itself and its error callback does
-    // not overwrite a terminal status, so a rejected incident stays rejected
-    // rather than being relabelled failed - but the instance must still stop.
-    await instance.waitForStatus("errored");
-    const error = await instance.getError();
-    expect(error.message).toContain("names the vendor, rewrite it");
-    expect(error.message.toLowerCase()).toContain("rejected");
+      // A rejection must reach the runtime as a failure. The agent has already
+      // recorded `rejected` from the decision itself and its error callback does
+      // not overwrite a terminal status, so a rejected incident stays rejected
+      // rather than being relabelled failed - but the instance must still stop.
+      await instance.waitForStatus("errored");
+      const error = await instance.getError();
+      expect(error.message).toContain("names the vendor, rewrite it");
+      expect(error.message.toLowerCase()).toContain("rejected");
 
-    // And it stops at the gate: nothing is published after a rejection.
-    expect(await stepRan(instance, "publish"), "a rejected draft must never publish").toBe(false);
+      // And it stops at the gate: nothing is published after a rejection.
+      expect(await stepRan(instance, "publish"), "a rejected draft must never publish").toBe(false);
     }),
     TEST_TIMEOUT
   );
 
   it("fails rather than publishing when the approval never arrives", () =>
     drive("timeout", async ({ id, instance }) => {
-    await stubSteps(instance);
-    await instance.modify(async (m) => {
-      await m.forceEventTimeout({ name: "await-approval" });
-    });
+      await stubSteps(instance);
+      await instance.modify(async (m) => {
+        await m.forceEventTimeout({ name: "await-approval" });
+      });
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
 
-    await instance.waitForStatus("errored");
-    expect(await stepRan(instance, "publish"), "a stale draft must never publish").toBe(false);
+      await instance.waitForStatus("errored");
+      expect(await stepRan(instance, "publish"), "a stale draft must never publish").toBe(false);
     }),
     TEST_TIMEOUT
   );
@@ -299,93 +299,93 @@ describe("TriageWorkflow: the approval gate", () => {
 describe("TriageWorkflow: step order", () => {
   it("runs exactly the six bound step names, and nothing else of its own", () =>
     drive("names", async ({ id, instance }) => {
-    await stubSteps(instance);
+      await stubSteps(instance);
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
-    await expectParkedAtApproval(instance);
-    await decide(instance, { approved: true });
-    await instance.waitForStatus("complete");
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await expectParkedAtApproval(instance);
+      await decide(instance, { approved: true });
+      await instance.waitForStatus("complete");
 
-    // Step names are durable identity: a rename changes which cached result a
-    // retry picks up, so the set is asserted against the bound enum rather
-    // than against a list copied into this file.
-    //
-    // `await-approval` is excluded from this loop because it is the one step
-    // that is a `waitForEvent` and not a `step.do`, so it never produces a
-    // step result for `waitForStepResult` to return. Its name is pinned
-    // instead by the `forceEventTimeout({ name: "await-approval" })` test
-    // above, which only has an effect if the engine finds a wait step under
-    // exactly that name - and by the resumption here, since the SDK would
-    // otherwise have parked this instance under its own default,
-    // "wait-for-approval".
-    for (const step of WORKFLOW_STEPS.filter((name) => name !== "await-approval")) {
-      expect(await stepRan(instance, step), `bound step ${step} did not run`).toBe(true);
-    }
-    expect(await instance.getOutput()).toBeDefined();
+      // Step names are durable identity: a rename changes which cached result a
+      // retry picks up, so the set is asserted against the bound enum rather
+      // than against a list copied into this file.
+      //
+      // `await-approval` is excluded from this loop because it is the one step
+      // that is a `waitForEvent` and not a `step.do`, so it never produces a
+      // step result for `waitForStepResult` to return. Its name is pinned
+      // instead by the `forceEventTimeout({ name: "await-approval" })` test
+      // above, which only has an effect if the engine finds a wait step under
+      // exactly that name - and by the resumption here, since the SDK would
+      // otherwise have parked this instance under its own default,
+      // "wait-for-approval".
+      for (const step of WORKFLOW_STEPS.filter((name) => name !== "await-approval")) {
+        expect(await stepRan(instance, step), `bound step ${step} did not run`).toBe(true);
+      }
+      expect(await instance.getOutput()).toBeDefined();
 
-    // The bound order, spelled out once, so a reordering of the enum fails here
-    // rather than silently changing what the order tests below mean.
-    expect([...WORKFLOW_STEPS]).toEqual([
-      "collect-signals",
-      "recall-similar",
-      "draft-hypothesis",
-      "draft-update",
-      "await-approval",
-      "publish"
-    ]);
+      // The bound order, spelled out once, so a reordering of the enum fails here
+      // rather than silently changing what the order tests below mean.
+      expect([...WORKFLOW_STEPS]).toEqual([
+        "collect-signals",
+        "recall-similar",
+        "draft-hypothesis",
+        "draft-update",
+        "await-approval",
+        "publish"
+      ]);
     }),
     TEST_TIMEOUT
   );
 
   it("collect-signals gates everything: when it fails, no later step runs", () =>
     drive("order-1", async ({ id, instance }) => {
-    await stubSteps(instance, { except: ["collect-signals"] });
-    await instance.modify(async (m) => {
-      await m.mockStepError({ name: "collect-signals" }, new Error("fixture unavailable"));
-    });
+      await stubSteps(instance, { except: ["collect-signals"] });
+      await instance.modify(async (m) => {
+        await m.mockStepError({ name: "collect-signals" }, new Error("fixture unavailable"));
+      });
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
-    await instance.waitForStatus("errored");
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await instance.waitForStatus("errored");
 
-    for (const step of ["recall-similar", "draft-hypothesis", "draft-update", "publish"]) {
-      expect(await stepRan(instance, step), `${step} ran despite collect-signals failing`).toBe(
-        false
-      );
-    }
+      for (const step of ["recall-similar", "draft-hypothesis", "draft-update", "publish"]) {
+        expect(await stepRan(instance, step), `${step} ran despite collect-signals failing`).toBe(
+          false
+        );
+      }
     }),
     TEST_TIMEOUT
   );
 
   it("draft-hypothesis precedes draft-update and publish, and follows collect-signals", () =>
     drive("order-3", async ({ id, instance }) => {
-    await stubSteps(instance, { except: ["draft-hypothesis"] });
-    await instance.modify(async (m) => {
-      await m.mockStepError({ name: "draft-hypothesis" }, new Error("model refused"));
-    });
+      await stubSteps(instance, { except: ["draft-hypothesis"] });
+      await instance.modify(async (m) => {
+        await m.mockStepError({ name: "draft-hypothesis" }, new Error("model refused"));
+      });
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
-    await instance.waitForStatus("errored");
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await instance.waitForStatus("errored");
 
-    expect(await stepRan(instance, "collect-signals")).toBe(true);
-    expect(await stepRan(instance, "recall-similar")).toBe(true);
-    expect(await stepRan(instance, "draft-update")).toBe(false);
-    expect(await stepRan(instance, "publish")).toBe(false);
+      expect(await stepRan(instance, "collect-signals")).toBe(true);
+      expect(await stepRan(instance, "recall-similar")).toBe(true);
+      expect(await stepRan(instance, "draft-update")).toBe(false);
+      expect(await stepRan(instance, "publish")).toBe(false);
     }),
     TEST_TIMEOUT
   );
 
   it("draft-update precedes publish, and follows draft-hypothesis", () =>
     drive("order-4", async ({ id, instance }) => {
-    await stubSteps(instance, { except: ["draft-update"] });
-    await instance.modify(async (m) => {
-      await m.mockStepError({ name: "draft-update" }, new Error("model refused"));
-    });
+      await stubSteps(instance, { except: ["draft-update"] });
+      await instance.modify(async (m) => {
+        await m.mockStepError({ name: "draft-update" }, new Error("model refused"));
+      });
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
-    await instance.waitForStatus("errored");
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await instance.waitForStatus("errored");
 
-    expect(await stepRan(instance, "draft-hypothesis")).toBe(true);
-    expect(await stepRan(instance, "publish")).toBe(false);
+      expect(await stepRan(instance, "draft-hypothesis")).toBe(true);
+      expect(await stepRan(instance, "publish")).toBe(false);
     }),
     TEST_TIMEOUT
   );
@@ -394,40 +394,40 @@ describe("TriageWorkflow: step order", () => {
 describe("TriageWorkflow: degradation", () => {
   it("triages on without recall when the recall step cannot be served", () =>
     drive("no-recall", async ({ id, instance }) => {
-    // recall-similar is left unstubbed so it can be forced to fail outright:
-    // this is the agent RPC being unavailable for the whole retry budget.
-    await stubSteps(instance, { except: ["recall-similar"] });
-    await instance.modify(async (m) => {
-      await m.mockStepError({ name: "recall-similar" }, new Error("agent unreachable"));
-    });
+      // recall-similar is left unstubbed so it can be forced to fail outright:
+      // this is the agent RPC being unavailable for the whole retry budget.
+      await stubSteps(instance, { except: ["recall-similar"] });
+      await instance.modify(async (m) => {
+        await m.mockStepError({ name: "recall-similar" }, new Error("agent unreachable"));
+      });
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor() });
 
-    // Recall is enrichment, not a precondition. The step fails, the triage
-    // continues, and the incident still reaches a human for approval.
-    expect(await stepRan(instance, "draft-hypothesis")).toBe(true);
-    await expectParkedAtApproval(instance);
+      // Recall is enrichment, not a precondition. The step fails, the triage
+      // continues, and the incident still reaches a human for approval.
+      expect(await stepRan(instance, "draft-hypothesis")).toBe(true);
+      await expectParkedAtApproval(instance);
 
-    await decide(instance, { approved: true });
-    await instance.waitForStatus("complete");
-    expect(((await instance.getOutput()) as PublishedUpdate).update).toBe(DRAFT);
+      await decide(instance, { approved: true });
+      await instance.waitForStatus("complete");
+      expect(((await instance.getOutput()) as PublishedUpdate).update).toBe(DRAFT);
     }),
     TEST_TIMEOUT
   );
 
   it("refuses an empty report without burning the retry budget", () =>
     drive("empty", async ({ id, instance }) => {
-    await stubSteps(instance);
+      await stubSteps(instance);
 
-    await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor("   \n  ") });
-    await instance.waitForStatus("errored");
+      await env.TRIAGE_WORKFLOW.create({ id, params: paramsFor("   \n  ") });
+      await instance.waitForStatus("errored");
 
-    // `getError()` reports the instance-level message, not the step's own, so
-    // what is assertable here is that the step refused *without* retrying -
-    // which is the whole point of NonRetryableError.
-    const error = await instance.getError();
-    expect(error.message).toContain("NonRetryableError");
-    expect(await stepRan(instance, "recall-similar")).toBe(false);
+      // `getError()` reports the instance-level message, not the step's own, so
+      // what is assertable here is that the step refused *without* retrying -
+      // which is the whole point of NonRetryableError.
+      const error = await instance.getError();
+      expect(error.message).toContain("NonRetryableError");
+      expect(await stepRan(instance, "recall-similar")).toBe(false);
     }),
     TEST_TIMEOUT
   );
@@ -470,5 +470,40 @@ describe("the seeded signal fixture", () => {
     const a = collectSeededSignals(REPORT, 42_000);
     const b = collectSeededSignals(REPORT, 42_000);
     expect(a).toEqual(b);
+  });
+});
+
+describe("seeded signals: the bundle the report matches best", () => {
+  // The case that exposed this. Live, this report hit `checkout-5xx` on the
+  // single word "payment" because that bundle is declared first, and the
+  // triage then blamed a checkout deploy for a queue backlog. Every bundle
+  // matched something, so nothing was empty and no test failed.
+  it("picks queue-backlog for a consumer-lag report, not checkout on the word payment", () => {
+    expect(
+      selectBundle(
+        "Payments webhook consumer is lagging 40 minutes behind and the retry queue is growing in us-east-1"
+      ).id
+    ).toBe("queue-backlog");
+  });
+
+  it("still picks checkout-5xx for an actual checkout report", () => {
+    expect(
+      selectBundle("Checkout is throwing 502s and 5xx rate is climbing after the deploy").id
+    ).toBe("checkout-5xx");
+  });
+
+  it("weighs matches rather than taking the first bundle declared", () => {
+    // "connection pool" is three database needles against checkout's one.
+    expect(
+      selectBundle("payment service connection pool is exhausted, postgres query queue deep").id
+    ).not.toBe("checkout-5xx");
+  });
+
+  it("falls back, and says so, when nothing matches", () => {
+    expect(selectBundle("the office wifi is flaky today").id).toBe("no-match");
+  });
+
+  it("is case-insensitive", () => {
+    expect(selectBundle("CHECKOUT 5XX SPIKE").id).toBe("checkout-5xx");
   });
 });

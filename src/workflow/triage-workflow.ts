@@ -37,17 +37,25 @@
  *      the signals keep the timestamps the hypothesis was written against.
  *
  * Step names are durable identity: renaming one changes which cached result a
- * retry picks up, which is why the six live in `WORKFLOW_STEPS` in
- * src/shared/types.ts as a bound enum and are never spelled inline here.
+ * retry picks up. Each name is therefore written once, in `STEP` below, and
+ * `satisfies` ties that object to the bound `WorkflowStepName` enum - so a
+ * step's durable identity and the name the UI lights up cannot drift apart,
+ * and a seventh step cannot be added here without changing the enum.
  *
  * WHAT THIS WORKFLOW DOES NOT DO
  *
  * It does not write to the database and it does not set incident status. It
  * has no `sql` tag of its own - the agent owns the Durable Object's storage -
- * and per the bound relay convention the agent derives every write from the
+ * so per the bound relay convention the agent derives every write from the
  * three callbacks this class makes: `reportProgress` on both edges of every
  * step, `step.reportComplete` once at the end, and the automatic error
  * callback `AgentWorkflow` fires when `run()` throws.
+ *
+ * It reads from the agent twice, both inside durable steps: `getIncidentView`,
+ * which is one of the three bound RPC methods, for the title and severity the
+ * agent classified at open; and `recallSimilarForTriage`, the one method that
+ * exists solely for this workflow, because the recall tables can only be
+ * reached through the `sql` tag the agent holds.
  */
 import { AgentWorkflow } from "agents/workflows";
 import type { AgentWorkflowEvent, AgentWorkflowStep } from "agents/workflows";
@@ -68,6 +76,28 @@ import type {
 } from "../shared/types.js";
 import { collectSeededSignals, signalLines } from "./seeded-signals.js";
 import type { CollectedSignals } from "./seeded-signals.js";
+
+// ---------------------------------------------------------------------------
+// Step identity
+// ---------------------------------------------------------------------------
+
+/**
+ * The only place this file spells a step name.
+ *
+ * `step.do()` and the progress edge for a step both read from here, so the
+ * cached-result key and the row the UI paints are the same string by
+ * construction rather than by proofreading. `satisfies` is what makes a typo
+ * or an invented seventh step a compile error instead of a step that silently
+ * never matches its cache.
+ */
+const STEP = {
+  signals: "collect-signals",
+  recall: "recall-similar",
+  hypothesis: "draft-hypothesis",
+  update: "draft-update",
+  approval: "await-approval",
+  publish: "publish"
+} as const satisfies Record<string, WorkflowStepName>;
 
 // ---------------------------------------------------------------------------
 // Tuning
@@ -252,12 +282,12 @@ export class TriageWorkflow extends AgentWorkflow<
     // the agent which step failed. Tracking it this way rather than wrapping
     // every step in its own try/catch keeps the sequence below readable as the
     // six-line procedure it is.
-    let current: WorkflowStepName = "collect-signals";
+    let current: WorkflowStepName = STEP.signals;
 
     try {
       // ----------------------------------------------------------------- 1
-      await this.edge("collect-signals", "running");
-      const signals = await step.do("collect-signals", FIXTURE_STEP, async () => {
+      await this.edge(STEP.signals, "running");
+      const signals = await step.do(STEP.signals, FIXTURE_STEP, async () => {
         if (report.trim() === "") {
           // A blank report cannot become a triage no matter how many times it
           // is retried, so this is the one genuinely non-retryable failure in
@@ -269,15 +299,15 @@ export class TriageWorkflow extends AgentWorkflow<
       });
       const lines = signalLines(signals);
       await this.edge(
-        "collect-signals",
+        STEP.signals,
         "complete",
         `${signals.note} bundle=${signals.bundleId}, ${signals.signals.length} signal(s):\n` +
           lines.map((l) => `- ${l}`).join("\n")
       );
 
       // ----------------------------------------------------------------- 2
-      current = "recall-similar";
-      await this.edge("recall-similar", "running");
+      current = STEP.recall;
+      await this.edge(STEP.recall, "running");
       // Recall is enrichment, not a precondition: the hypothesis prompt is
       // written to cope with an empty list, so a room whose memory cannot be
       // read should still get a triage. The retry budget on the step is spent
@@ -291,11 +321,11 @@ export class TriageWorkflow extends AgentWorkflow<
       // like a room with no history.
       let recalled: IncidentMemory[] = [];
       try {
-        recalled = await step.do("recall-similar", RPC_STEP, () =>
+        recalled = await step.do(STEP.recall, RPC_STEP, () =>
           this.recallSimilar(incidentId, report)
         );
         await this.edge(
-          "recall-similar",
+          STEP.recall,
           "complete",
           recalled.length === 0
             ? "No similar past incident in this room's memory."
@@ -303,14 +333,14 @@ export class TriageWorkflow extends AgentWorkflow<
                 recalled.map((m) => `${m.title} [${m.severity}]`).join("; ")
         );
       } catch (error) {
-        await this.edge("recall-similar", "failed", describeFailure(error));
+        await this.edge(STEP.recall, "failed", describeFailure(error));
       }
 
       // ----------------------------------------------------------------- 3
-      current = "draft-hypothesis";
-      await this.edge("draft-hypothesis", "running");
+      current = STEP.hypothesis;
+      await this.edge(STEP.hypothesis, "running");
       const diagnosis = await step.do<Diagnosis>(
-        "draft-hypothesis",
+        STEP.hypothesis,
         MODEL_STEP,
         async () => {
           // The read and the inference share one step because the step is the
@@ -351,15 +381,15 @@ export class TriageWorkflow extends AgentWorkflow<
         }
       );
       await this.edge(
-        "draft-hypothesis",
+        STEP.hypothesis,
         "complete",
         `[${diagnosis.severity}] ${diagnosis.title}\n${diagnosis.hypothesis}`
       );
 
       // ----------------------------------------------------------------- 4
-      current = "draft-update";
-      await this.edge("draft-update", "running");
-      const draft = await step.do("draft-update", MODEL_STEP, async () => {
+      current = STEP.update;
+      await this.edge(STEP.update, "running");
+      const draft = await step.do(STEP.update, MODEL_STEP, async () => {
         const written = await model.complete({
           ...statusUpdatePrompt({
             title: diagnosis.title,
@@ -371,16 +401,16 @@ export class TriageWorkflow extends AgentWorkflow<
         });
         return requireString(requireJson(written.text, "status update"), "update", "status update");
       });
-      await this.edge("draft-update", "complete", draft);
+      await this.edge(STEP.update, "complete", draft);
 
       // ----------------------------------------------------------------- 5
-      current = "await-approval";
+      current = STEP.approval;
       // The `running` edge of this step is what the agent watches for: seeing
       // it is what moves the incident to `awaiting_approval` and lights up the
       // approve and reject controls. So the draft itself goes in the detail -
       // the human is told what they are approving in the same frame that asks
       // them to approve it, rather than having to go and find it.
-      await this.edge("await-approval", "running", draft);
+      await this.edge(STEP.approval, "running", draft);
 
       // `waitForApproval` is `step.waitForEvent` plus the decision. The step
       // name is passed explicitly because the SDK would otherwise use
@@ -395,25 +425,25 @@ export class TriageWorkflow extends AgentWorkflow<
       // letting the error propagate is what distinguishes "a human said no"
       // from "the triage broke".
       const approval = await this.waitForApproval<{ reason?: string } | undefined>(step, {
-        stepName: "await-approval",
+        stepName: STEP.approval,
         timeout: APPROVAL_TIMEOUT
       });
       await this.edge(
-        "await-approval",
+        STEP.approval,
         "complete",
         approval?.reason === undefined ? "Approved." : `Approved: ${approval.reason}`
       );
 
       // ----------------------------------------------------------------- 6
-      current = "publish";
-      await this.edge("publish", "running");
+      current = STEP.publish;
+      await this.edge(STEP.publish, "running");
       // This step does no I/O, and that is the point: it is the commit. It
       // freezes the approved text and the publication time into one cached
       // value, so if the instance is evicted between here and the completion
       // callback below, the replay reports the identical record. Without the
       // step, `publishedAt` would be re-read from the clock on replay and the
       // published timeline entry would disagree with itself.
-      const published = await step.do<PublishedUpdate>("publish", COMMIT_STEP, async () => ({
+      const published = await step.do<PublishedUpdate>(STEP.publish, COMMIT_STEP, async () => ({
         incidentId,
         title: diagnosis.title,
         severity: diagnosis.severity,
@@ -423,7 +453,7 @@ export class TriageWorkflow extends AgentWorkflow<
         signalProvenance: signals.provenance,
         signalBundleId: signals.bundleId
       }));
-      await this.edge("publish", "complete", published.update);
+      await this.edge(STEP.publish, "complete", published.update);
 
       // Durable and idempotent - the SDK wraps it in a step of its own, which
       // is why it is called out here at the top level and never from inside a
