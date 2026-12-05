@@ -148,7 +148,17 @@ export const jsonError = (code: ErrorCode, message: string): Response =>
  */
 export type DecisionResult =
   | { ok: true }
-  | { ok: false; code: "CONFLICT" | "NOT_FOUND"; message: string };
+  | {
+      ok: false;
+      /**
+       * UPSTREAM_FAILED is in here because the alternative was worse: when the
+       * Workflow service cannot be reached, reporting CONFLICT would tell the
+       * caller the incident is not awaiting approval, which is a different and
+       * untrue thing. src/index.ts maps this straight to the bound status.
+       */
+      code: "CONFLICT" | "NOT_FOUND" | "UPSTREAM_FAILED";
+      message: string;
+    };
 
 // ---------------------------------------------------------------------------
 // WebSocket envelope
