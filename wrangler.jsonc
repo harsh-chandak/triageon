@@ -25,10 +25,27 @@
   // One IncidentAgent instance per chat room. Binding name must equal the class
   // name: routeAgentRequest derives /agents/incident-agent/:room from it, and
   // runWorkflow() auto-detects the agent binding from the class name.
+  // Semantic recall. 768 dimensions / cosine because that is what
+  // @cf/baai/bge-base-en-v1.5 emits; both are fixed at index creation and
+  // cannot be changed later.
+  "vectorize": [
+    { "binding": "VECTORIZE", "index_name": "triageon-incident-memory" }
+  ],
+
+  // Two agents. IncidentAgent owns one chat room's incidents; IncidentCommander
+  // is a single instance above them that sees every room, which is the only way
+  // to notice that three services broke at once.
   "durable_objects": {
-    "bindings": [{ "name": "IncidentAgent", "class_name": "IncidentAgent" }]
+    "bindings": [
+      { "name": "IncidentAgent", "class_name": "IncidentAgent" },
+      { "name": "IncidentCommander", "class_name": "IncidentCommander" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["IncidentAgent"] }],
+  // Never edit a shipped migration - add a tag.
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["IncidentAgent"] },
+    { "tag": "v2", "new_sqlite_classes": ["IncidentCommander"] }
+  ],
 
   "workflows": [
     {

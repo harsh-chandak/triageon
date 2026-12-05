@@ -1,0 +1,91 @@
+{
+  "id": "triageon-v2",
+  "goal": "Turn the fixed six-step triage into an agent that chooses its own tools, recalls past incidents by meaning rather than shared words, escalates on its own when a human does not answer, and reports into a commander that sees every room at once.",
+  "scope": {
+    "in": [
+      "Tool calling: the model picks from a closed set of tools and the loop runs them, with an iteration cap",
+      "Semantic recall: Workers AI embeddings in Vectorize, behind a seam, with keyword recall kept as the fallback",
+      "IncidentCommander: a second Durable Object above the rooms that correlates incidents across them",
+      "Scheduled escalation when the approval gate goes unanswered",
+      "Tests for all four that pass with no Cloudflare account"
+    ],
+    "out": [
+      "Replacing the six durable steps - the tool loop runs inside a step, it does not replace the workflow",
+      "Removing keyword recall - semantic recall is additive, because embeddings need a network and keyword matching does not",
+      "Real observability integrations - the tools read the same seeded fixture and say so",
+      "Authentication"
+    ]
+  },
+  "decisions": [
+    { "kind": "naming", "subject": "vectorize index name", "value": "triageon-incident-memory",
+      "rationale": "Created with 768 dimensions and cosine distance, which bge-base-en-v1.5 fixes and which cannot be changed after creation. Under 32 characters, per the get-started page's stricter rule." },
+    { "kind": "naming", "subject": "vectorize binding name", "value": "VECTORIZE",
+      "rationale": "What the Cloudflare docs use, so every snippet a reviewer knows still reads correctly." },
+    { "kind": "naming", "subject": "commander durable object class name", "value": "IncidentCommander",
+      "rationale": "Incident commander is what the role is called on a real rota, so the class says what it does without a comment. Not FleetAgent: nothing else here is called a fleet." },
+    { "kind": "naming", "subject": "commander durable object binding name", "value": "IncidentCommander",
+      "rationale": "Equal to the class name, same reason as IncidentAgent: routeAgentRequest derives its URL segment from the binding." },
+    { "kind": "naming", "subject": "commander instance name", "value": "global",
+      "rationale": "There is exactly one commander and every room addresses it by this literal. Correlation only works if all rooms report to the same instance, so the name is a constant and never a parameter." },
+    { "kind": "naming", "subject": "embedding model id", "value": "@cf/baai/bge-base-en-v1.5",
+      "rationale": "768 dimensions, which is what the index was created for. Its id appears once, as the default argument of the embedder, exactly like the chat model." },
+
+    { "kind": "convention", "subject": "embedding pooling", "value": "Always pooling 'cls', passed explicitly on every call, never left to the default. The model card recommends cls for accuracy and warns that embeddings from the two pooling methods are not compatible, so a stored vector and a query vector must be produced the same way or the similarity is meaningless.",
+      "rationale": "This is the recall equivalent of the keyword write/match split: two call sites that pool differently produce a silent, total loss of recall quality with nothing failing. Passing it explicitly everywhere means a change is visible in a diff." },
+    { "kind": "convention", "subject": "semantic recall is additive, not a replacement", "value": "recall-similar runs semantic search first and falls back to the keyword scan when embedding or Vectorize fails or returns nothing. Both paths return RecallHit. A failure of the semantic path is recorded as a timeline error and degrades the step, it never fails the triage.",
+      "rationale": "Embeddings need a network and a remote binding; keyword matching needs neither. Keeping both means the demo still recalls something when Workers AI is rate-limited or the daily allocation is spent, which on a free plan is a real operating condition and not a hypothetical." },
+    { "kind": "convention", "subject": "recall seam", "value": "src/memory/semantic.ts exports vectorizeRecall(index: VectorizeIndex) and memoryRecall() satisfying RecallIndex from src/shared/types.ts, plus workersAiEmbedder(ai) and scriptedEmbedder() satisfying Embedder. Nothing outside that module touches env.VECTORIZE, and memoryRecall computes real cosine similarity rather than returning a canned list.",
+      "rationale": "Vectorize is remote-only like Workers AI, so an un-seamed call makes the whole suite need an account. A fake that computes real cosine similarity also means the ranking itself is under test, which a canned list would not give." },
+    { "kind": "convention", "subject": "vector id and metadata", "value": "The vector id is the incident id verbatim, so remembering the same incident twice upserts rather than duplicating. Metadata carries title, severity, resolution and room, each a string, well under the 10KiB per-vector limit, so a recall hit needs no second read.",
+      "rationale": "Vectorize caps vector ids at 64 bytes, which the bound incident id format fits with room to spare. Putting the display fields in metadata keeps recall to one round trip." },
+    { "kind": "convention", "subject": "tool calling message protocol", "value": "Cloudflare's flat tool shape {name, description, parameters} - never the OpenAI {type:'function', function:{...}} wrapper. A tool result goes back as two messages: {role:'assistant', content: JSON.stringify(toolCall)} then {role:'tool', content: JSON.stringify(result)}. No tool_call_id is sent, because Workers AI does not document one.",
+      "rationale": "Taken from the Workers AI function-calling page rather than from OpenAI habit. The docs show the flat shape and say nothing about accepting the wrapper, and they show the two-message result form with no id field. Guessing the OpenAI shape here is the single easiest way to get silently ignored tools." },
+    { "kind": "convention", "subject": "tool loop iteration cap", "value": "The loop runs at most 4 model turns per triage. On the 4th it is called with no tools, forcing prose. Exceeding the cap is not an error: the loop returns what it has, with a note recording that it stopped early.",
+      "rationale": "A tool loop with no cap is an unbounded bill and an unbounded latency, and the free Workers AI allocation is 10,000 neurons a day. Forcing the last turn to answer without tools is what stops the model ending a triage having only ever called tools." },
+    { "kind": "convention", "subject": "tool arguments are validated before the tool runs", "value": "Every tool validates its own arguments and returns a structured error as its result rather than throwing, so a hallucinated argument becomes something the model can read and correct on the next turn. A tool the model invents that is not in the bound set returns an error result naming the tools that do exist.",
+      "rationale": "The model will get an argument wrong, and the useful response is to tell it so in the loop rather than to fail the triage. Throwing would turn a recoverable mistake into a failed incident." },
+    { "kind": "convention", "subject": "escalation policy", "value": "An incident sitting in awaiting_approval for 10 minutes escalates one severity level, sev3 to sev2 to sev1, at most twice, and records an approval_decision event naming the escalation. The schedule is cancelled the moment the incident leaves awaiting_approval. sev1 does not escalate further.",
+      "rationale": "The point of the human gate is that nothing ships unreviewed, but a gate nobody answers is its own outage. Capping at two escalations stops a forgotten incident from paging forever, and cancelling on exit stops an approved incident being escalated by a timer that already fired." },
+    { "kind": "convention", "subject": "what the commander is told and when", "value": "IncidentAgent reports to the commander exactly twice per incident: once when it opens, and once when it reaches a terminal status. Reports are fire-and-forget from the agent's point of view - a commander that is unreachable is recorded as a timeline error and never fails or delays the triage.",
+      "rationale": "The commander is a correlation aid, not a dependency. Making the room's triage wait on a second Durable Object would turn one agent's bad day into every room's bad day, which is the opposite of what a supervisor is for." },
+    { "kind": "convention", "subject": "how the commander decides two incidents are related", "value": "Deterministic, not a model call: two open incidents correlate when they overlap on at least two recall keywords and opened within 15 minutes of each other. The commander's note is written in code. No inference happens in the commander at all.",
+      "rationale": "A correlation that a model invents cannot be explained to the person being paged at 3am, and it would spend neurons on every incident open. A rule that is two lines of SQL is auditable, free, and good enough to demonstrate the coordination, which is the part being shown." },
+
+    { "kind": "enum", "subject": "triage tool names", "value": ["escalate_severity", "get_error_rate", "get_queue_health", "get_recent_deploys", "search_past_incidents"],
+      "rationale": "A closed set so the UI can label each call, the loop can reject an invented tool by name, and the prompt can list them exhaustively. Five is enough for the model to have a real choice to get wrong, which is the point of showing the loop at all." },
+    { "kind": "enum", "subject": "fleet correlation outcomes", "value": ["correlated", "independent", "unavailable"],
+      "rationale": "unavailable is a first-class outcome, not an error: the commander being unreachable must be visible in the timeline as a thing that did not happen, rather than silently looking like 'no correlation found'." },
+
+    { "kind": "api-contract", "subject": "fleet view route", "value": { "method": "GET", "path": "/api/fleet", "status": 200 },
+      "rationale": "Returns the commander's open incidents across every room and the correlations it has drawn. Without it the second agent is invisible to anyone reading the repo, and a coordination feature nobody can see is a coordination feature nobody believes." },
+
+    { "kind": "schema", "subject": "fleet incidents incident id column", "value": { "field": "fleet_incidents.incident_id", "type": "text", "nullable": false },
+      "rationale": "Primary key of the commander's own table. The commander keeps its own copy rather than reading across Durable Objects, because a Durable Object cannot query another's storage." },
+    { "kind": "schema", "subject": "fleet incidents room column", "value": { "field": "fleet_incidents.room", "type": "text", "nullable": false },
+      "rationale": "Which room owns the incident. The whole reason the commander exists is that this column has more than one value." },
+    { "kind": "schema", "subject": "fleet incidents keywords column", "value": { "field": "fleet_incidents.keywords", "type": "text", "nullable": false },
+      "rationale": "The same bound space-separated format as incident_memories, so one keyword module serves both and correlation cannot drift from recall." },
+    { "kind": "schema", "subject": "fleet incidents opened at column", "value": { "field": "fleet_incidents.opened_at", "type": "integer", "nullable": false },
+      "rationale": "Epoch milliseconds, per the bound timestamp decision. The 15-minute correlation window is arithmetic on this column." },
+    { "kind": "schema", "subject": "fleet correlations parent id column", "value": { "field": "fleet_correlations.parent_id", "type": "text", "nullable": false },
+      "rationale": "The incident that opened first becomes the parent, so the grouping is stable no matter what order later reports arrive in." }
+  ],
+  "openSubjects": [
+    { "kind": "convention", "subject": "the wording of the tool-use system prompt", "note": "the tools unit owns it; it must name every bound tool and must not invent one" },
+    { "kind": "convention", "subject": "cosine similarity threshold for a recall hit", "note": "below some score a hit is noise; the semantic unit picks the number and justifies it" },
+    { "kind": "convention", "subject": "how the commander's note reads in a timeline", "note": "the fleet unit writes the sentence; it is code, not a model call" }
+  ],
+  "units": [
+    { "id": "tools", "goal": "The tool-calling seam and the loop: five tools over the seeded fixture and recall, a Workers AI tool model, a scripted tool model for tests, and a capped loop that runs what the model asks for and feeds results back. Delivered as modules the lead wires into the workflow.", "files": ["src/llm/tools.ts", "src/llm/tool-loop.ts", "src/llm/tool-model.ts", "tests/tools.test.ts"], "mayDecide": ["convention"], "dependsOn": [] },
+    { "id": "semantic", "goal": "Embeddings and vector recall: a Workers AI embedder, a Vectorize-backed RecallIndex, and an in-memory one that computes real cosine similarity so the suite runs offline. Plus the hybrid resolver that prefers semantic recall and falls back to keywords.", "files": ["src/llm/embeddings.ts", "src/memory/semantic.ts", "tests/semantic.test.ts"], "mayDecide": ["convention"], "dependsOn": [] },
+    { "id": "fleet", "goal": "IncidentCommander: a second Durable Object holding every room's open incidents, correlating them by shared keywords inside a time window, and answering a fleet view. Deterministic, no inference, and never a dependency of a room's triage.", "files": ["src/fleet/**", "tests/fleet.test.ts"], "mayDecide": ["convention"], "dependsOn": [] },
+    { "id": "escalate", "goal": "The escalation policy as pure functions: given an incident's status, severity and how long it has waited, decide whether to escalate, to what, and whether to keep watching. Delivered as a module the lead calls from the agent's scheduled callback.", "files": ["src/escalation/**", "tests/escalation.test.ts"], "mayDecide": ["convention"], "dependsOn": [] }
+  ],
+  "acceptance": [
+    { "id": "v2-typecheck", "statement": "The whole project typechecks, so no unit drifted from the shared declarations", "check": "npm run typecheck", "unit": "tools" },
+    { "id": "v2-tools", "statement": "The loop runs a tool the model asks for and feeds the result back in the bound two-message form; an invented tool name returns an error result naming the real tools instead of throwing; bad arguments come back as a readable error; the loop stops at the cap and the final turn is made with no tools; no test calls env.AI", "check": "npx vitest run tests/tools.test.ts --reporter=dot", "unit": "tools" },
+    { "id": "v2-semantic", "statement": "The in-memory index ranks by real cosine similarity; a query close in meaning but sharing no words outranks one sharing a word but not a meaning; remembering the same incident twice upserts rather than duplicating; the hybrid resolver falls back to keyword recall when the embedder throws; no test calls env.AI or env.VECTORIZE", "check": "npx vitest run tests/semantic.test.ts --reporter=dot", "unit": "semantic" },
+    { "id": "v2-fleet", "statement": "Two incidents in different rooms sharing two keywords inside the window correlate and the first becomes the parent; one shared keyword does not correlate; the same pair outside the window does not correlate; a terminal incident leaves the open set; the fleet view lists rooms and correlations", "check": "npx vitest run tests/fleet.test.ts --reporter=dot", "unit": "fleet" },
+    { "id": "v2-escalate", "statement": "Ten minutes in awaiting_approval escalates sev3 to sev2 and sev2 to sev1; sev1 does not escalate; escalation stops after two; any status other than awaiting_approval cancels the watch; the decision is a pure function of status, severity, elapsed time and escalation count", "check": "npx vitest run tests/escalation.test.ts --reporter=dot", "unit": "escalate" }
+  ]
+}

@@ -40,6 +40,20 @@ export const SCHEMA_STATEMENTS: readonly string[] = [
   // `keywords` is a lowercase space-separated string matched with LIKE, because
   // SQLite cannot index into a JSON array without an extension and recall has
   // to work on the free plan.
+  // The escalation watch. Agent lifecycle state rather than incident memory,
+  // which is why it is not in src/memory: it exists only while a human has not
+  // answered the gate, and it is deleted the moment they do.
+  //
+  // entered_at is stored once and never updated, so escalation N is owed at
+  // N x the interval. A tick delayed by eviction then still sees the whole debt
+  // instead of forgiving the time the object spent asleep.
+  `CREATE TABLE IF NOT EXISTS incident_watches (
+     incident_id TEXT    PRIMARY KEY NOT NULL,
+     entered_at  INTEGER NOT NULL,
+     escalations INTEGER NOT NULL,
+     schedule_id TEXT
+   )`,
+
   `CREATE TABLE IF NOT EXISTS incident_memories (
      incident_id TEXT    PRIMARY KEY NOT NULL,
      title       TEXT    NOT NULL,

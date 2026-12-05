@@ -43,10 +43,14 @@ export const TIMELINE_EVENT_KINDS = [
   "human_message",
   "agent_message",
   "workflow_progress",
+  // What the model chose to call while investigating, and what came back.
+  "tool_call",
   "hypothesis",
   "draft_update",
   "approval_decision",
   "published_update",
+  // This incident was tied to one in another room by the commander.
+  "correlation",
   "error"
 ] as const;
 export type TimelineEventKind = (typeof TIMELINE_EVENT_KINDS)[number];
@@ -197,7 +201,20 @@ export type ServerMessage =
         detail?: string;
       }
     >
-  | Envelope<"status-changed", { incidentId: string; status: IncidentStatus }>
+  | Envelope<
+      "status-changed",
+      {
+        incidentId: string;
+        status: IncidentStatus;
+        /**
+         * Present when the severity moved. Escalation raises severity without
+         * changing status, and the badge an on-call person reads first is the
+         * severity - so a status-only frame would leave it stale while the
+         * incident paged harder.
+         */
+        severity?: Severity;
+      }
+    >
   | Envelope<"error", { code: ErrorCode; message: string }>;
 
 export type ClientMessageType = ClientMessage["type"];
@@ -240,4 +257,122 @@ export type IncidentAgentRpc = {
     approved: boolean,
     reason?: string
   ): Promise<DecisionResult>;
+};
+
+// ---------------------------------------------------------------------------
+// Tool calling
+// ---------------------------------------------------------------------------
+
+/**
+ * One tool offered to the model.
+ *
+ * Deliberately Cloudflare's flat shape - name, description, parameters - and
+ * not the OpenAI `{type:"function", function:{...}}` wrapper. The Workers AI
+ * docs document the flat form and say nothing about accepting the wrapper, so
+ * the flat form is the one that is known to work.
+ */
+export type ToolSpec = {
+  name: string;
+  description: string;
+  parameters: {
+    type: "object";
+    properties: Record<string, { type: string; description: string }>;
+    required?: string[];
+  };
+};
+
+/** A tool the model asked for. `arguments` arrives already parsed. */
+export type ToolCall = { name: string; arguments: Record<string, unknown> };
+
+/** One turn of a tool-calling conversation. */
+export type ChatTurn = {
+  role: "system" | "user" | "assistant" | "tool";
+  content: string;
+};
+
+export type ToolModelRequest = {
+  messages: ChatTurn[];
+  tools: ToolSpec[];
+  maxTokens?: number;
+};
+
+export type ToolModelReply = { text: string; toolCalls: ToolCall[] };
+
+/**
+ * The tool-calling seam.
+ *
+ * Separate from TriageModel rather than bolted onto it: a tool loop needs the
+ * whole message history, which `complete({system,user})` cannot express, and
+ * widening TriageModel would have broken every existing caller and test for no
+ * gain. Same discipline as TriageModel though - nothing calls env.AI directly,
+ * so the suite still runs with no Cloudflare account.
+ */
+export type ToolCallingModel = { chat(req: ToolModelRequest): Promise<ToolModelReply> };
+
+/** What one tool run produced, as the loop records it. */
+export type ToolResult = {
+  name: string;
+  arguments: Record<string, unknown>;
+  /** JSON-encoded, because that is what goes back to the model. */
+  result: string;
+  ok: boolean;
+};
+
+// ---------------------------------------------------------------------------
+// Semantic recall
+// ---------------------------------------------------------------------------
+
+/** One recalled incident and how close it was. */
+export type RecallHit = {
+  incidentId: string;
+  /** Cosine similarity in [0,1]; higher is closer. */
+  score: number;
+  title: string;
+  severity: Severity;
+  resolution: string;
+};
+
+/**
+ * The recall seam.
+ *
+ * Vectorize has no local implementation, exactly like Workers AI, so the suite
+ * would need an account the moment anything called it directly. An in-memory
+ * implementation stands in for tests and computes real cosine similarity, so
+ * the tests exercise the ranking rather than a stub that returns a fixed list.
+ */
+export type RecallIndex = {
+  remember(memory: IncidentMemory, embedding: number[]): Promise<void>;
+  search(
+    embedding: number[],
+    limit: number,
+    excludeIncidentId?: string
+  ): Promise<RecallHit[]>;
+};
+
+/** Turns text into a vector. Separate from RecallIndex so either can be faked alone. */
+export type Embedder = { embed(text: string): Promise<number[]> };
+
+// ---------------------------------------------------------------------------
+// Fleet coordination
+// ---------------------------------------------------------------------------
+
+/** What one room tells the commander when an incident opens or ends. */
+export type FleetReport = {
+  incidentId: string;
+  room: string;
+  title: string;
+  severity: Severity;
+  status: IncidentStatus;
+  keywords: string;
+  openedAt: number;
+};
+
+/** The commander's answer: is this part of something bigger? */
+export type CorrelationVerdict = {
+  correlated: boolean;
+  /** Set when this incident was folded into a wider event. */
+  parentId?: string;
+  relatedIncidentIds: string[];
+  /** One sentence for the timeline, written by the commander, not a model. */
+  note: string;
 };
