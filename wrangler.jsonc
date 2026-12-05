@@ -1,0 +1,40 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "triageon",
+  "main": "src/index.ts",
+  // Kept in step with the runtime the test suite uses: @cloudflare/vitest-plugin
+  // pins miniflare 5.20261201, whose workerd supports dates up to 2026-12-01.
+  // Tests and production therefore run identical runtime semantics. Raise both
+  // together, never this one alone.
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+
+  // The chat front end. Static files are served directly; anything that is not
+  // a file on disk reaches the Worker, which is how /api/* and the agent
+  // WebSocket route get through.
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
+
+  // Workers AI. No API token involved - inference is reached through the binding,
+  // which is why this repo needs no secret to run.
+  "ai": { "binding": "AI" },
+
+  // One IncidentAgent instance per chat room. Binding name must equal the class
+  // name: routeAgentRequest derives /agents/incident-agent/:room from it, and
+  // runWorkflow() auto-detects the agent binding from the class name.
+  "durable_objects": {
+    "bindings": [{ "name": "IncidentAgent", "class_name": "IncidentAgent" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["IncidentAgent"] }],
+
+  "workflows": [
+    {
+      "name": "triage-workflow",
+      "binding": "TRIAGE_WORKFLOW",
+      "class_name": "TriageWorkflow"
+    }
+  ]
+}

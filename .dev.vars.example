@@ -1,0 +1,13 @@
+# Triageon needs no secrets in its default configuration.
+#
+# Workers AI is reached through the `AI` binding declared in wrangler.jsonc,
+# so there is no API token to set and nothing here is required to run the app
+# or the test suite.
+#
+# This file exists for the case where you point the model seam at an external
+# provider instead of Workers AI. Copy it to `.dev.vars` (gitignored) and fill
+# in what you need; in production use `wrangler secret put <NAME>` rather than
+# a file.
+
+# Optional: override the Workers AI model id without editing source.
+# TRIAGEON_MODEL_ID="@cf/meta/llama-3.3-70b-instruct-fp8-fast"

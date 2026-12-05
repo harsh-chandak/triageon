@@ -1,0 +1,494 @@
+{
+  "id": "triageon",
+  "goal": "A deployed Cloudflare agent that triages an on-call incident from chat: a Durable Object holds the incident timeline and past-incident memory in SQLite, a Workflow runs the triage as durable steps and pauses for human approval before publishing a status update, and Workers AI (Llama 3.3) does the classification and drafting.",
+  "scope": {
+    "in": [
+      "One Worker serving a static chat front end plus the agent routes",
+      "IncidentAgent (Durable Object via the agents SDK) owning incident state, timeline and recall memory in SQLite",
+      "TriageWorkflow (AgentWorkflow) running collect-signals, recall-similar, draft-hypothesis, draft-update, await-approval, publish",
+      "Workers AI Llama 3.3 behind an injectable model seam so the suite runs with no Cloudflare credentials",
+      "Vitest suite on @cloudflare/vitest-pool-workers covering the Durable Object, the Workflow via introspection, and the served page",
+      "README and a DESIGN.md generated from this decision log"
+    ],
+    "out": [
+      "Real integrations with PagerDuty, Datadog or Sentry - collect-signals reads a seeded fixture and the README says so plainly",
+      "Authentication and multi-tenancy",
+      "Voice input - the assignment allows chat or voice and this is chat",
+      "Running the deploy - the Cloudflare account is the user's and he deploys it himself",
+      "Publishing anything to npm"
+    ]
+  },
+  "decisions": [
+    {
+      "kind": "naming",
+      "subject": "project and worker name",
+      "value": "triageon",
+      "rationale": "Picked by the user from his own three candidates; the only one that does not collide with a funded company in the observability space (Observo AI, Vigilix LLC). It appears in package.json, wrangler.jsonc and the README title and nowhere else, so renaming stays a one-command change."
+    },
+    {
+      "kind": "naming",
+      "subject": "agent durable object class name",
+      "value": "IncidentAgent",
+      "rationale": "One incident per Durable Object instance, so the class is named after the thing it owns rather than after the app."
+    },
+    {
+      "kind": "naming",
+      "subject": "agent durable object binding name",
+      "value": "IncidentAgent",
+      "rationale": "routeAgentRequest derives the URL segment from the binding name, so binding must equal class name for /agents/incident-agent/:room to resolve. runWorkflow also auto-detects the agent binding from the class name when the two match, which removes the agentBinding option from every call site."
+    },
+    {
+      "kind": "naming",
+      "subject": "triage workflow class name",
+      "value": "TriageWorkflow",
+      "rationale": "Extends AgentWorkflow from the agents package; named for the process it runs, not the agent that starts it."
+    },
+    {
+      "kind": "naming",
+      "subject": "triage workflow binding name",
+      "value": "TRIAGE_WORKFLOW",
+      "rationale": "SCREAMING_SNAKE matches the Cloudflare Workflows docs examples, and the visual difference from the Durable Object binding stops the two being confused at a call site."
+    },
+    {
+      "kind": "naming",
+      "subject": "workers ai binding name",
+      "value": "AI",
+      "rationale": "The Cloudflare docs use AI throughout; a different name buys nothing and makes every snippet a reviewer knows wrong."
+    },
+    {
+      "kind": "naming",
+      "subject": "static assets binding name",
+      "value": "ASSETS",
+      "rationale": "Matches the Cloudflare static-assets docs, so the fall-through in src/index.ts reads the way a reviewer expects."
+    },
+    {
+      "kind": "naming",
+      "subject": "workers ai model id",
+      "value": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+      "rationale": "Taken from the model's own Cloudflare docs page rather than from memory. It is the default argument of workersAiModel() and the only occurrence of the string in src/, so swapping models is a one-line change and no unit can hardcode a stale id."
+    },
+    {
+      "kind": "convention",
+      "subject": "timestamp representation",
+      "value": "Integer epoch milliseconds everywhere: SQLite columns, WebSocket payloads and HTTP JSON. Never an ISO string on the wire. Formatting for humans happens only in the browser at render time.",
+      "rationale": "Both choices are reasonable and they are not interchangeable in SQLite ORDER BY, where ISO strings sort by text. Integers sort correctly, survive JSON and need no parsing. Fixing it now stops the agent writing ISO while the workflow writes epoch."
+    },
+    {
+      "kind": "convention",
+      "subject": "incident id format",
+      "value": "inc_ followed by base36 epoch milliseconds, an underscore, and 4 lowercase hex characters: inc_m4k2p1_9f3a. Minted only by IncidentAgent; no other unit generates an incident id.",
+      "rationale": "Sorts lexicographically by creation time, short enough to read aloud on a call, and collision-resistant enough for a demo. A single minting site means the format cannot drift between units."
+    },
+    {
+      "kind": "convention",
+      "subject": "error response body shape",
+      "value": "Every non-2xx HTTP response body is {\"error\":{\"code\":\"SCREAMING_SNAKE\",\"message\":\"human sentence\"}} with a matching status. The codes in use are BAD_REQUEST 400, NOT_FOUND 404, CONFLICT 409 and UPSTREAM_FAILED 502. Never a bare string body and never a lone message field.",
+      "rationale": "The Worker, the agent and the front end all serialise or parse this. Left open, three units each invent a shape and the UI error path renders undefined."
+    },
+    {
+      "kind": "convention",
+      "subject": "websocket message envelope",
+      "value": "Every WebSocket frame in both directions is JSON with exactly two keys: {type, data}. type is kebab-case and data is always an object, even when empty. No other top-level keys and no bare payloads.",
+      "rationale": "The Durable Object broadcasts and the browser parses. A fixed two-key envelope lets the UI switch on one field and never guess where the payload lives."
+    },
+    {
+      "kind": "convention",
+      "subject": "client to server websocket message types",
+      "value": "Exactly three: human-message with {text}, approve with {reason} optional, reject with {reason} required. Anything else is answered with an error frame of code BAD_REQUEST and is not acted on.",
+      "rationale": "Naming the full set stops the front end sending a message the agent never handles, which fails silently over a WebSocket."
+    },
+    {
+      "kind": "convention",
+      "subject": "server to client websocket message types",
+      "value": "Exactly five: incident-opened with {incidentId,title,severity,status,createdAt}; timeline-event with {incidentId,event}; workflow-progress with {incidentId,workflowId,step,status,detail optional}; status-changed with {incidentId,status}; error with {code,message}.",
+      "rationale": "The UI reducer must be exhaustive over this set, and a worker that invents a sixth type produces a frame the UI drops on the floor."
+    },
+    {
+      "kind": "convention",
+      "subject": "incident memory recall interface",
+      "value": "src/memory/store.ts exports exactly: createTables(sql), openIncident(sql,row), appendEvent(sql,e), listEvents(sql,incidentId), setStatus(sql,incidentId,status,updatedAt), setWorkflowId(sql,incidentId,workflowId), getIncident(sql,incidentId), rememberIncident(sql,memory), recallSimilar(sql,keywords,excludeIncidentId,limit). Reads return undefined or an empty array on a miss and never throw.",
+      "rationale": "The memory unit writes these and the agent and workflow units call them at the same time. One written-down signature list is what lets all three be built in parallel instead of in sequence."
+    },
+    {
+      "kind": "convention",
+      "subject": "sql tag injection for the memory layer",
+      "value": "Every src/memory export takes the Agent's this.sql tagged template as its first parameter, typed as SqlTag in src/shared/types.ts. No memory export reads this, imports the agents package, or closes over an Agent instance.",
+      "rationale": "Passing the tag in rather than subclassing is what makes the store testable without booting a Durable Object, and it is why memory and agent can be written simultaneously."
+    },
+    {
+      "kind": "convention",
+      "subject": "llm provider seam",
+      "value": "src/llm/model.ts declares TriageModel with one method, complete({system,user,maxTokens}) returning {text}. It exports workersAiModel(ai, modelId) and scriptedModel(replies). IncidentAgent and TriageWorkflow never touch env.AI directly; production wiring passes workersAiModel(env.AI) and tests pass scriptedModel.",
+      "rationale": "The suite has to pass with no Cloudflare account, and the AI binding always runs remotely even under wrangler dev. An un-seamed env.AI call would make every test require credentials and a network."
+    },
+    {
+      "kind": "convention",
+      "subject": "llm failure handling",
+      "value": "A model call that throws, times out or returns empty text is recorded as a timeline event of kind error with code UPSTREAM_FAILED, and the owning workflow step fails. No unit publishes or stores an empty draft, and no unit silently substitutes placeholder prose for a failed call.",
+      "rationale": "The failure mode worth preventing is a published status update that is blank or invented because the model call failed quietly."
+    },
+    {
+      "kind": "convention",
+      "subject": "workflow progress payload shape",
+      "value": "reportProgress is called with {step,status,detail optional} where step is one of the six bound step names and status is one of the bound progress status values. It is called with running on entry to every step and complete on exit, so the UI sees both edges.",
+      "rationale": "The agent re-broadcasts this and the UI renders a six-row step list from it. A fixed shape lets the UI draw all six steps up front and light them up, instead of discovering step names at runtime."
+    },
+    {
+      "kind": "convention",
+      "subject": "worker request routing order",
+      "value": "src/index.ts tries routeAgentRequest first, then the explicit /api/* table, then falls through to env.ASSETS.fetch(request). A path under /api/ that matches no route returns NOT_FOUND in the bound error shape rather than falling through to assets.",
+      "rationale": "Order is the whole behaviour of the entry point. Falling through to assets on an unmatched API path would serve the HTML page with status 200 to a fetch expecting JSON, which is the kind of bug that looks like a front-end parse error."
+    },
+    {
+      "kind": "convention",
+      "subject": "front end module purity",
+      "value": "public/app.js is a plain ES module with no build step and no dependencies. It exports pure functions, including reduce(state,message) returning the next state, and touches document only inside init(), which index.html calls from an inline module script. Importing app.js must have no side effects.",
+      "rationale": "This is what makes the front end testable without jsdom or a bundler. A module that reaches for document at import time cannot be imported by the runner, and the UI becomes the one unit with no acceptance check."
+    },
+    {
+      "kind": "convention",
+      "subject": "secret handling",
+      "value": "No secrets in the repository. .dev.vars is gitignored and .dev.vars.example is committed. The default configuration needs no API key at all because Workers AI is reached through the AI binding; anything live goes in with wrangler secret put.",
+      "rationale": "This repo is a public hiring artifact. The default path has to be cloneable and runnable by a reviewer, and there must be nothing for a later commit to leak."
+    },
+    {
+      "kind": "convention",
+      "subject": "test runner and the offline requirement",
+      "value": "vitest with @cloudflare/vitest-pool-workers, reading wrangler.jsonc. Every test must pass with no Cloudflare account, no wrangler login and no network. No test may call env.AI. Workflow tests drive the real Workflow through introspectWorkflowInstance from cloudflare:test, stubbing steps and sending the approval event. One test file per unit under tests/, named after the unit.",
+      "rationale": "Acceptance has to be runnable here and on a reviewer's fresh clone. A test that reached the AI binding would turn the suite into something only the account owner can run."
+    },
+    {
+      "kind": "enum",
+      "subject": "incident severity levels",
+      "value": [
+        "sev1",
+        "sev2",
+        "sev3"
+      ],
+      "rationale": "Three levels is what a small on-call rota actually uses, and the model has to emit one of them verbatim. Lowercase with no separator is safe as a JSON value, a SQLite value and a CSS class suffix."
+    },
+    {
+      "kind": "enum",
+      "subject": "incident status values",
+      "value": [
+        "new",
+        "triaging",
+        "awaiting_approval",
+        "published",
+        "rejected",
+        "failed"
+      ],
+      "rationale": "The real lifecycle, including the two terminal states a human causes and the one the runtime causes. Without rejected in the set the approval gate has nowhere to land."
+    },
+    {
+      "kind": "enum",
+      "subject": "timeline event kinds",
+      "value": [
+        "human_message",
+        "agent_message",
+        "workflow_progress",
+        "hypothesis",
+        "draft_update",
+        "approval_decision",
+        "published_update",
+        "error"
+      ],
+      "rationale": "The timeline is both the memory and the UI render list. A closed set lets the UI map kind to a visual treatment exhaustively, and lets recall filter to the kinds worth remembering rather than replaying chatter."
+    },
+    {
+      "kind": "enum",
+      "subject": "workflow step names",
+      "value": [
+        "collect-signals",
+        "recall-similar",
+        "draft-hypothesis",
+        "draft-update",
+        "await-approval",
+        "publish"
+      ],
+      "rationale": "Step names are durable identity in Workflows - renaming one changes which cached result a retry picks up. Fixing the six now also lets the UI render the whole list before the first progress frame arrives."
+    },
+    {
+      "kind": "enum",
+      "subject": "workflow progress status values",
+      "value": [
+        "complete",
+        "failed",
+        "running"
+      ],
+      "rationale": "Three states cover every edge the UI draws. Kept separate from incident status because a step failing is not the incident failing."
+    },
+    {
+      "kind": "api-contract",
+      "subject": "chat page route",
+      "value": {
+        "method": "GET",
+        "path": "/",
+        "status": 200
+      },
+      "rationale": "Served from the ASSETS binding by fall-through, so the demo is one URL with nothing to build."
+    },
+    {
+      "kind": "api-contract",
+      "subject": "health route",
+      "value": {
+        "method": "GET",
+        "path": "/api/health",
+        "status": 200
+      },
+      "rationale": "Body is {ok:true,name:\"triageon\"}. The first thing anyone curls after a deploy, and the cheapest proof the Worker is live without spending a neuron."
+    },
+    {
+      "kind": "api-contract",
+      "subject": "open incident route",
+      "value": {
+        "method": "POST",
+        "path": "/api/incidents",
+        "status": 201
+      },
+      "rationale": "Accepts {text} and returns {incidentId}. 201 because it creates a resource. Exists alongside the WebSocket so the whole flow is demonstrable with curl, which a reviewer will do before opening a browser."
+    },
+    {
+      "kind": "api-contract",
+      "subject": "read incident route",
+      "value": {
+        "method": "GET",
+        "path": "/api/incidents/:id",
+        "status": 200
+      },
+      "rationale": "Returns {incident,events} so the timeline can be inspected without a socket; 404 NOT_FOUND for an unknown id."
+    },
+    {
+      "kind": "api-contract",
+      "subject": "approval decision route",
+      "value": {
+        "method": "POST",
+        "path": "/api/incidents/:id/decision",
+        "status": 202
+      },
+      "rationale": "Accepts {approved,reason} and returns 202, not 200, because the workflow resumes asynchronously and the response is an acknowledgement rather than the outcome. 409 CONFLICT when the incident is not awaiting_approval."
+    },
+    {
+      "kind": "schema",
+      "subject": "incidents id column",
+      "value": {
+        "field": "incidents.id",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "Primary key, holding the bound incident id format."
+    },
+    {
+      "kind": "schema",
+      "subject": "incidents status column",
+      "value": {
+        "field": "incidents.status",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "Holds one of the bound incident status values. Stored as text rather than an integer code so the database is readable in the dashboard during a demo."
+    },
+    {
+      "kind": "schema",
+      "subject": "incidents created at column",
+      "value": {
+        "field": "incidents.created_at",
+        "type": "integer",
+        "nullable": false
+      },
+      "rationale": "Epoch milliseconds per the timestamp decision, which is what makes ORDER BY correct."
+    },
+    {
+      "kind": "schema",
+      "subject": "incidents workflow id column",
+      "value": {
+        "field": "incidents.workflow_id",
+        "type": "text",
+        "nullable": true
+      },
+      "rationale": "Null between opening the incident and the workflow starting, so it must be nullable; a worker assuming NOT NULL here would have to invent a placeholder id."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident events incident id column",
+      "value": {
+        "field": "incident_events.incident_id",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "The join key the timeline is read by."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident events kind column",
+      "value": {
+        "field": "incident_events.kind",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "One of the bound timeline event kinds."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident events meta column",
+      "value": {
+        "field": "incident_events.meta",
+        "type": "text",
+        "nullable": true
+      },
+      "rationale": "JSON-encoded text or null. Nullable so the common case writes no placeholder, and text rather than a blob so it is readable in the dashboard."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident events created at column",
+      "value": {
+        "field": "incident_events.created_at",
+        "type": "integer",
+        "nullable": false
+      },
+      "rationale": "Epoch milliseconds; the timeline's sort key."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident memories incident id column",
+      "value": {
+        "field": "incident_memories.incident_id",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "Primary key of the recall table, deliberately a separate table from incidents so memory survives an incident row being pruned."
+    },
+    {
+      "kind": "schema",
+      "subject": "incident memories keywords column",
+      "value": {
+        "field": "incident_memories.keywords",
+        "type": "text",
+        "nullable": false
+      },
+      "rationale": "A lowercase space-separated string matched with LIKE. Text rather than a JSON array because SQLite cannot index into JSON without an extension, and recall has to work on the free plan."
+    }
+  ],
+  "openSubjects": [
+    {
+      "kind": "convention",
+      "subject": "prompt text for incident classification",
+      "note": "the llm unit owns the wording, but it must make the model emit one of the bound severity levels verbatim"
+    },
+    {
+      "kind": "convention",
+      "subject": "keyword extraction for recall",
+      "note": "how a free-text report becomes the lowercase space-separated string that incident_memories.keywords is matched against"
+    },
+    {
+      "kind": "convention",
+      "subject": "front end dom hook names",
+      "note": "element ids and data attributes in index.html; the ui unit decides and its own test asserts them"
+    },
+    {
+      "kind": "convention",
+      "subject": "seeded signal fixture shape",
+      "note": "what collect-signals reads instead of a real Datadog or Sentry query, and where the fixture lives"
+    }
+  ],
+  "units": [
+    {
+      "id": "memory",
+      "goal": "The incident store and the recall memory: create the tables, append and read the timeline, move status and workflow id, remember a resolved incident, and find past incidents similar to this one by keyword. Pure functions over an injected sql tag so they are testable without a Durable Object.",
+      "files": [
+        "src/memory/**",
+        "tests/memory.test.ts"
+      ],
+      "mayDecide": [
+        "convention"
+      ],
+      "dependsOn": []
+    },
+    {
+      "id": "llm",
+      "goal": "The Workers AI seam and the triage prompts: classify a report into a title and a severity, extract recall keywords, draft a hypothesis from the report plus recalled incidents, and draft a customer-facing status update. Plus a scripted model so every other unit can test offline.",
+      "files": [
+        "src/llm/**",
+        "tests/llm.test.ts"
+      ],
+      "mayDecide": [
+        "convention"
+      ],
+      "dependsOn": []
+    },
+    {
+      "id": "agent",
+      "goal": "IncidentAgent: the Durable Object that owns an incident. Takes chat over WebSocket and HTTP, mints the incident id, opens the incident, starts the triage workflow, relays workflow progress and completion to connected clients, and applies the human approve or reject decision.",
+      "files": [
+        "src/agent/**",
+        "tests/agent.test.ts"
+      ],
+      "mayDecide": [
+        "convention"
+      ],
+      "dependsOn": []
+    },
+    {
+      "id": "workflow",
+      "goal": "TriageWorkflow: the durable six-step triage that calls back into its own agent over RPC - collect signals, recall similar incidents, draft a hypothesis, draft the update, wait for human approval, publish. Survives eviction, reports progress on both edges of every step, and writes the outcome into recall memory.",
+      "files": [
+        "src/workflow/**",
+        "tests/workflow.test.ts"
+      ],
+      "mayDecide": [
+        "convention"
+      ],
+      "dependsOn": []
+    },
+    {
+      "id": "ui",
+      "goal": "The chat front end: one page, no build step, that opens the agent WebSocket, renders the incident timeline and the six-step workflow progress, and gives the on-call human an approve control and a reject control that requires a reason.",
+      "files": [
+        "public/**",
+        "tests/ui.test.ts"
+      ],
+      "mayDecide": [
+        "convention"
+      ],
+      "dependsOn": []
+    }
+  ],
+  "acceptance": [
+    {
+      "id": "a-typecheck",
+      "statement": "The whole project typechecks against the shared declarations, so no unit has drifted from the contract's interfaces",
+      "check": "npm run typecheck",
+      "unit": "memory"
+    },
+    {
+      "id": "a-memory",
+      "statement": "Tables create idempotently; the timeline round-trips in insertion order; status and workflow id move; recallSimilar finds a past incident by a shared keyword, excludes the current incident, respects the limit, and returns an empty array rather than throwing on a miss",
+      "check": "npx vitest run tests/memory.test.ts --reporter=dot",
+      "unit": "memory"
+    },
+    {
+      "id": "a-llm",
+      "statement": "Every prompt builder returns a system and a user string; classification parses only a bound severity value and rejects anything else; scriptedModel returns its replies in order; a model that throws or returns empty text surfaces as UPSTREAM_FAILED rather than an empty draft",
+      "check": "npx vitest run tests/llm.test.ts --reporter=dot",
+      "unit": "llm"
+    },
+    {
+      "id": "a-agent",
+      "statement": "A human-message frame opens an incident, appends a human_message event and broadcasts incident-opened; POST /api/incidents returns 201 with an id in the bound format; a decision while the incident is not awaiting_approval returns 409 CONFLICT in the bound error shape; onWorkflowProgress re-broadcasts as workflow-progress",
+      "check": "npx vitest run tests/agent.test.ts --reporter=dot",
+      "unit": "agent"
+    },
+    {
+      "id": "a-workflow",
+      "statement": "Driven through introspectWorkflowInstance with stubbed steps: the six steps run in the bound order, the instance parks at await-approval, an approve event resumes it through publish, a reject raises WorkflowRejectedError and leaves the incident rejected, and no step calls env.AI",
+      "check": "npx vitest run tests/workflow.test.ts --reporter=dot",
+      "unit": "workflow"
+    },
+    {
+      "id": "a-ui",
+      "statement": "app.js imports with no side effects; reduce handles every one of the five server-to-client types and ignores an unknown type without throwing; GET / through SELF serves the page and it contains the approve control, the reject control and a slot for all six workflow steps",
+      "check": "npx vitest run tests/ui.test.ts --reporter=dot",
+      "unit": "ui"
+    }
+  ]
+}

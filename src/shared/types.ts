@@ -1,0 +1,233 @@
+/**
+ * Shared declarations for triageon.
+ *
+ * Every type here is the written form of a decision bound at PM layer before
+ * any unit was written (see concord/contract.json and DESIGN.md). Units import
+ * from this file; they do not redeclare these shapes. If a change here is
+ * needed, the decision changes first.
+ */
+
+// ---------------------------------------------------------------------------
+// Storage access
+// ---------------------------------------------------------------------------
+
+/**
+ * The Agent's `this.sql` tagged template, as the memory layer receives it.
+ *
+ * Passing the tag in rather than subclassing is what lets src/memory be tested
+ * without booting a Durable Object.
+ */
+export type SqlTag = <T = Record<string, string | number | boolean | null>>(
+  strings: TemplateStringsArray,
+  ...values: (string | number | boolean | null)[]
+) => T[];
+
+// ---------------------------------------------------------------------------
+// Closed sets
+// ---------------------------------------------------------------------------
+
+export const SEVERITIES = ["sev1", "sev2", "sev3"] as const;
+export type Severity = (typeof SEVERITIES)[number];
+
+export const INCIDENT_STATUSES = [
+  "new",
+  "triaging",
+  "awaiting_approval",
+  "published",
+  "rejected",
+  "failed"
+] as const;
+export type IncidentStatus = (typeof INCIDENT_STATUSES)[number];
+
+export const TIMELINE_EVENT_KINDS = [
+  "human_message",
+  "agent_message",
+  "workflow_progress",
+  "hypothesis",
+  "draft_update",
+  "approval_decision",
+  "published_update",
+  "error"
+] as const;
+export type TimelineEventKind = (typeof TIMELINE_EVENT_KINDS)[number];
+
+/**
+ * Step names are durable identity in Cloudflare Workflows: renaming one changes
+ * which cached result a retry picks up. The order here is the order they run.
+ */
+export const WORKFLOW_STEPS = [
+  "collect-signals",
+  "recall-similar",
+  "draft-hypothesis",
+  "draft-update",
+  "await-approval",
+  "publish"
+] as const;
+export type WorkflowStepName = (typeof WORKFLOW_STEPS)[number];
+
+export const PROGRESS_STATUSES = ["running", "complete", "failed"] as const;
+export type ProgressStatus = (typeof PROGRESS_STATUSES)[number];
+
+export const isSeverity = (v: unknown): v is Severity =>
+  typeof v === "string" && (SEVERITIES as readonly string[]).includes(v);
+
+export const isIncidentStatus = (v: unknown): v is IncidentStatus =>
+  typeof v === "string" && (INCIDENT_STATUSES as readonly string[]).includes(v);
+
+// ---------------------------------------------------------------------------
+// Rows
+// ---------------------------------------------------------------------------
+
+/** A row of `incidents`. Timestamps are epoch milliseconds. */
+export type IncidentRow = {
+  id: string;
+  title: string;
+  severity: Severity;
+  status: IncidentStatus;
+  summary: string | null;
+  createdAt: number;
+  updatedAt: number;
+  workflowId: string | null;
+};
+
+/** A row of `incident_events`. `meta` is already JSON-parsed. */
+export type TimelineEvent = {
+  id: number;
+  incidentId: string;
+  kind: TimelineEventKind;
+  body: string;
+  meta: Record<string, unknown> | null;
+  createdAt: number;
+};
+
+/**
+ * A row of `incident_memories` - what the agent remembers about a resolved
+ * incident. Deliberately a separate table from `incidents` so recall survives
+ * an incident row being pruned.
+ */
+export type IncidentMemory = {
+  incidentId: string;
+  title: string;
+  severity: Severity;
+  /** Lowercase, space-separated, matched with LIKE. */
+  keywords: string;
+  resolution: string;
+  createdAt: number;
+};
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+export const ERROR_CODES = {
+  BAD_REQUEST: 400,
+  NOT_FOUND: 404,
+  CONFLICT: 409,
+  UPSTREAM_FAILED: 502
+} as const;
+
+export type ErrorCode = keyof typeof ERROR_CODES;
+
+/** The only non-2xx body shape in this app. */
+export type ApiErrorBody = { error: { code: ErrorCode; message: string } };
+
+export const errorBody = (code: ErrorCode, message: string): ApiErrorBody => ({
+  error: { code, message }
+});
+
+export const jsonError = (code: ErrorCode, message: string): Response =>
+  Response.json(errorBody(code, message), { status: ERROR_CODES[code] });
+
+/**
+ * The result of a human decision reaching the agent.
+ *
+ * This is a returned union rather than a thrown error on purpose: `instanceof`
+ * does not survive Durable Object RPC serialisation, so an entry point that
+ * caught a custom error class would be matching on a message string to pick a
+ * status code.
+ */
+export type DecisionResult =
+  | { ok: true }
+  | { ok: false; code: "CONFLICT" | "NOT_FOUND"; message: string };
+
+// ---------------------------------------------------------------------------
+// WebSocket envelope
+// ---------------------------------------------------------------------------
+
+/** Every frame, both directions, is exactly these two keys. */
+export type Envelope<TType extends string, TData extends object> = {
+  type: TType;
+  data: TData;
+};
+
+export type ClientMessage =
+  | Envelope<"human-message", { text: string }>
+  | Envelope<"approve", { incidentId: string; reason?: string }>
+  | Envelope<"reject", { incidentId: string; reason: string }>;
+
+export type ServerMessage =
+  | Envelope<
+      "incident-opened",
+      {
+        incidentId: string;
+        title: string;
+        severity: Severity;
+        status: IncidentStatus;
+        createdAt: number;
+      }
+    >
+  | Envelope<"timeline-event", { incidentId: string; event: TimelineEvent }>
+  | Envelope<
+      "workflow-progress",
+      {
+        incidentId: string;
+        workflowId: string;
+        step: WorkflowStepName;
+        status: ProgressStatus;
+        detail?: string;
+      }
+    >
+  | Envelope<"status-changed", { incidentId: string; status: IncidentStatus }>
+  | Envelope<"error", { code: ErrorCode; message: string }>;
+
+export type ClientMessageType = ClientMessage["type"];
+export type ServerMessageType = ServerMessage["type"];
+
+// ---------------------------------------------------------------------------
+// Cross-unit surfaces
+// ---------------------------------------------------------------------------
+
+/** What the workflow reports on both edges of every step. */
+export type TriageProgress = {
+  step: WorkflowStepName;
+  status: ProgressStatus;
+  detail?: string;
+};
+
+/** Params the agent passes to the workflow when it starts a triage. */
+export type TriageWorkflowParams = {
+  incidentId: string;
+  /** The on-call human's original report, verbatim. */
+  report: string;
+  room: string;
+};
+
+/** What GET /api/incidents/:id returns, and what the UI renders from. */
+export type IncidentView = {
+  incident: IncidentRow;
+  events: TimelineEvent[];
+};
+
+/**
+ * The three methods src/index.ts calls on an IncidentAgent stub. The agent
+ * class must satisfy this; the typechecker is the enforcer.
+ */
+export type IncidentAgentRpc = {
+  openIncidentFromText(text: string): Promise<{ incidentId: string }>;
+  getIncidentView(incidentId: string): Promise<IncidentView | null>;
+  submitDecision(
+    incidentId: string,
+    approved: boolean,
+    reason?: string
+  ): Promise<DecisionResult>;
+};
