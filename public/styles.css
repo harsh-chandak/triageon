@@ -320,6 +320,12 @@ body {
 .event[data-kind="agent_message"]    { border-left-color: var(--line); }
 .event[data-kind="workflow_progress"]{ border-left-color: var(--line); background: transparent; }
 .event[data-kind="workflow_progress"] .event-body { color: var(--text-dim); }
+/* A tool call is deliberately the quietest row in the timeline: there are
+   several per incident and they are evidence, not narrative. */
+.event[data-kind="tool_call"]        { border-left-color: var(--text-faint); background: transparent; }
+.event[data-kind="tool_call"] .event-kind { color: var(--text-dim); }
+/* Except when it failed - then it is worth a glance. */
+.event[data-kind="tool_call"]:has(.tool-call[data-ok="false"]) { border-left-color: var(--danger); }
 .event[data-kind="hypothesis"]       { border-left-color: var(--accent); }
 .event[data-kind="hypothesis"] .event-kind { color: var(--accent); }
 .event[data-kind="draft_update"]     { border-left-color: var(--warn); }
@@ -328,6 +334,17 @@ body {
 .event[data-kind="approval_decision"] .event-kind { color: var(--warn); }
 .event[data-kind="published_update"] { border-left-color: var(--ok); background: var(--ok-soft); }
 .event[data-kind="published_update"] .event-kind { color: var(--ok); }
+/* A correlation is loud when it found something and silent when it did not,
+   which is the difference between the three bound outcomes. */
+.event[data-kind="correlation"]      { border-left-color: var(--warn); background: var(--warn-soft); }
+.event[data-kind="correlation"] .event-kind { color: var(--warn); }
+.event[data-kind="correlation"][data-outcome="independent"],
+.event[data-kind="correlation"][data-outcome="unavailable"] {
+  background: transparent;
+  border-left-color: var(--line);
+}
+.event[data-kind="correlation"][data-outcome="independent"] .event-kind,
+.event[data-kind="correlation"][data-outcome="unavailable"] .event-kind { color: var(--text-faint); }
 .event[data-kind="error"]            { border-left-color: var(--danger); background: var(--danger-soft); }
 .event[data-kind="error"] .event-kind { color: var(--danger); }
 
@@ -502,6 +519,260 @@ body {
 
 .approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .approval-actions .button { flex: 1; justify-content: center; }
+
+/* ------------------------------------------------------------ tool calls */
+
+/*
+ * One line: what the model chose to call, what it passed, and how it went.
+ * Several of these land per incident, so the row is sized to be skimmed in a
+ * column rather than read - and what came back is folded into a <details> so
+ * the timeline keeps its shape whether the result was 20 bytes or 2KB.
+ */
+.tool-call {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+  min-width: 0;
+}
+
+.tool-name {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 1px 6px;
+  overflow-wrap: anywhere;
+}
+
+/* A tool name outside the bound five still renders; it is only marked. */
+.tool-call[data-unknown-tool="true"] .tool-name {
+  color: var(--warn);
+  border-color: var(--warn);
+  background: var(--warn-soft);
+}
+
+.tool-args { display: flex; flex-wrap: wrap; gap: 8px; min-width: 0; }
+
+.tool-arg {
+  display: inline-flex;
+  align-items: baseline;
+  /* No gap: the "=" drawn after the key is the separator, and a gap either
+     side of it reads as `since = 13:30` rather than as one argument. */
+  gap: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  min-width: 0;
+}
+.tool-arg-key { color: var(--text-faint); white-space: nowrap; }
+.tool-arg-key::after { content: "="; }
+.tool-arg-value { color: var(--text-dim); overflow-wrap: anywhere; }
+
+.tool-more { font-family: var(--mono); font-size: 11px; color: var(--text-faint); }
+
+.tool-outcome {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+.tool-call[data-ok="true"] .tool-outcome {
+  color: var(--ok); border-color: var(--ok); background: var(--ok-soft);
+}
+.tool-call[data-ok="false"] .tool-outcome {
+  color: var(--danger); border-color: var(--danger); background: var(--danger-soft);
+}
+
+/* A result short enough for the line stays on the line. */
+.tool-result-line {
+  margin: 5px 0 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.tool-result { margin-top: 5px; }
+
+.tool-result-head {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+/* Suppress the native marker in both engines, then draw our own. */
+.tool-result-head::-webkit-details-marker { display: none; }
+.tool-result-head::before { content: "\25b8\00a0"; color: var(--text-faint); }
+.tool-result[open] .tool-result-head::before { content: "\25be\00a0"; }
+.tool-result[open] .tool-result-head { color: var(--text-faint); }
+.tool-result-head:focus-visible { outline: none; color: var(--accent); }
+
+.tool-result-body {
+  margin: 5px 0 0;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ---------------------------------------------------------- fleet panel */
+
+/*
+ * Hidden until there is something to say. `hidden` on a flex child is
+ * display:none, so an idle console pays nothing for it - not even the rail's
+ * 14px gap.
+ */
+.fleet {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--line);
+}
+.fleet[hidden] { display: none; }
+
+/* Correlated is the one state this panel exists to make unmissable. */
+.fleet[data-correlated="true"] .panel-title { color: var(--warn); }
+.fleet[data-correlated="true"] .fleet-lede {
+  color: var(--text);
+  font-weight: 650;
+  border-left: 3px solid var(--warn);
+  background: var(--warn-soft);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+}
+
+.fleet-body { display: flex; flex-direction: column; gap: 10px; }
+
+.fleet-lede { margin: 0; color: var(--text-dim); font-size: 13px; }
+
+.fleet-subhead {
+  margin: 0;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.fleet-links,
+.fleet-incidents {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.fleet-link-row {
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--warn);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 8px 10px;
+}
+.fleet-link-row[data-outcome="unavailable"] { border-left-color: var(--text-faint); }
+
+.fleet-note { margin: 0 0 4px; font-size: 12.5px; overflow-wrap: anywhere; }
+
+.fleet-link {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.fleet-link-label {
+  font-size: 10px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.fleet-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 5px;
+  overflow-wrap: anywhere;
+}
+
+/*
+ * The keywords a correlation was drawn on. The commander's rule is arithmetic,
+ * not inference, so these are the evidence for the tie and are shown as such.
+ */
+.fleet-keyword {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--warn);
+  background: var(--warn-soft);
+  border: 1px solid var(--warn);
+  border-radius: 4px;
+  padding: 0 5px;
+  white-space: nowrap;
+}
+
+.fleet-room {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  padding: 0 7px;
+  white-space: nowrap;
+}
+
+.fleet-incident {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 8px;
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  min-width: 0;
+}
+.fleet-incident[data-severity="sev1"] { border-color: var(--danger); }
+
+.fleet-incident-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+.fleet-incident[data-severity="sev1"] .fleet-incident-title { color: var(--text); }
+
+.fleet-incident .badge { margin-left: auto; }
+
+.fleet-aside { margin: 0; font-size: 11.5px; color: var(--text-faint); }
 
 /* --------------------------------------------------------- responsive */
 

@@ -7,6 +7,13 @@
  *          approve control, the reject control and a slot for all six workflow
  *          steps.
  *
+ *   [a-ui-v2] the timeline is exhaustive over all TEN bound event kinds; a
+ *          tool_call row shows the tool the model chose, its arguments and
+ *          whether it worked, compactly; a correlation row shows which
+ *          incidents were tied together; the fleet panel renders the
+ *          commander's view, renders NOTHING when there is nothing to say, and
+ *          survives a /api/fleet body whose shape it has never seen.
+ *
  * This file runs inside a Workers runtime: there is no DOM and no jsdom. That
  * is the point. public/app.js cannot import from src/, so the closed sets it
  * mirrors by hand could drift from src/shared/types.ts silently - these tests
@@ -20,28 +27,46 @@ import { describe, it, expect } from "vitest";
 import {
   CLIENT_MESSAGE_TYPES,
   DEFAULT_ROOM,
+  FLEET_OUTCOMES,
+  FLEET_POLL_MS,
+  FLEET_URL,
   IDS,
   INCIDENT_STATUSES as UI_INCIDENT_STATUSES,
+  KIND_LABELS,
   SERVER_MESSAGE_TYPES,
   SEVERITIES as UI_SEVERITIES,
   TIMELINE_EVENT_KINDS as UI_TIMELINE_EVENT_KINDS,
+  TOOL_LABELS,
+  TOOL_NAMES,
   WORKFLOW_STEPS as UI_WORKFLOW_STEPS,
   agentSocketUrl,
+  collapseWhitespace,
   decisionMessage,
   escapeHtml,
+  eventKindLabel,
+  fleetModel,
+  fleetPanelHidden,
   humanMessage,
   initialState,
   isAwaitingApproval,
+  normaliseCorrelation,
+  normaliseFleet,
+  normaliseToolCall,
   parseFrame,
   reduce,
   renderApprovalPrompt,
   renderConnection,
   renderError,
+  renderFleetPanel,
   renderIncidentCard,
   renderTimeline,
+  renderTimelineEvent,
+  renderToolCall,
   renderWorkflowSteps,
   roomFromSearch,
-  setConnection
+  setConnection,
+  setFleet,
+  truncate
 } from "../public/app.js";
 
 // The authoritative sets, for the drift check.
@@ -662,5 +687,1029 @@ describe("the page the Worker serves", () => {
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain("export function reduce");
+  });
+});
+
+// ===========================================================================
+// v2: tool calls, correlations and the fleet panel
+//
+// The two new event kinds arrive in the EXISTING timeline-event frame, so there
+// is nothing new to test at the envelope level - ONE_OF_EACH above is still
+// exactly five entries and that is the point. What needs testing is that the
+// reducer accepts the two new kinds, that the renderer is exhaustive over all
+// ten, and that the fleet panel renders the commander's view, renders nothing
+// when there is nothing to say, and does not throw on a shape it has not seen.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// v2 fixtures
+// ---------------------------------------------------------------------------
+
+/** A timeline-event frame carrying an arbitrary kind, body and meta. */
+const kindEvent = (
+  kind: string,
+  body: string,
+  meta: unknown = null,
+  id = 11
+): unknown => ({
+  type: "timeline-event",
+  data: {
+    incidentId: INC,
+    event: { id, incidentId: INC, kind, body, meta, createdAt: 1_764_000_002_000 }
+  }
+});
+
+/**
+ * The ASSUMED tool_call meta: `ToolResult` from src/shared/types.ts.
+ *
+ * Nothing in the project emitted a tool_call event when these were written, so
+ * this fixture is an assumption and the tests below deliberately also drive the
+ * reader with other plausible key names and with no meta at all.
+ */
+const toolMeta = (over: Record<string, unknown> = {}) => ({
+  name: "get_recent_deploys",
+  arguments: { service: "checkout-api", since: "2026-12-05T13:30:00Z" },
+  result: '{"deploys":[{"sha":"9f3a1c","at":"14:02","service":"checkout-api"}]}',
+  ok: true,
+  ...over
+});
+
+const toolEvent = (over: Record<string, unknown> = {}, body = "Investigating.") =>
+  kindEvent("tool_call", body, toolMeta(over));
+
+/** The ASSUMED correlation meta: `CorrelationVerdict`, plus the parent id. */
+const correlationMeta = (over: Record<string, unknown> = {}) => ({
+  correlated: true,
+  parentId: INC,
+  relatedIncidentIds: [OTHER],
+  note: "Shares redis and timeout with an incident in payments.",
+  ...over
+});
+
+const correlationEvent = (over: Record<string, unknown> = {}) =>
+  kindEvent(
+    "correlation",
+    "Tied to inc_m4k2p2_0000 in payments: both mention redis and timeout.",
+    correlationMeta(over),
+    12
+  );
+
+/**
+ * A GET /api/fleet body in the ASSUMED shape.
+ *
+ * Written before src/fleet/ existed, off FleetReport and CorrelationVerdict in
+ * src/shared/types.ts. It is kept now that the real shape is known (see
+ * VERIFIED_FLEET_VIEW below) because it is a second shape the reader has to
+ * cope with, and coping with both is the actual requirement.
+ */
+const FLEET_BODY = {
+  incidents: [
+    {
+      incidentId: INC,
+      room: "default",
+      title: "checkout-api p99 at 4s",
+      severity: "sev1",
+      status: "triaging",
+      keywords: "checkout latency deploy timeout",
+      openedAt: 1_764_000_000_000
+    },
+    {
+      incidentId: OTHER,
+      room: "payments",
+      title: "card authorisation timeouts",
+      severity: "sev2",
+      status: "triaging",
+      keywords: "card auth redis timeout",
+      openedAt: 1_764_000_000_500
+    }
+  ],
+  correlations: [
+    {
+      correlated: true,
+      parentId: INC,
+      relatedIncidentIds: [OTHER],
+      note: "Opened 500ms apart sharing timeout; the first is the parent."
+    }
+  ]
+};
+
+/** A state with an incident open and a fleet view folded in. */
+const withFleet = (payload: unknown = FLEET_BODY) =>
+  setFleet(reduce(initialState(), opened()), payload);
+
+// ---------------------------------------------------------------------------
+// The closed set grew to ten
+// ---------------------------------------------------------------------------
+
+describe("the ten bound timeline event kinds", () => {
+  it("carries exactly ten, including the two new ones", () => {
+    expect(UI_TIMELINE_EVENT_KINDS).toHaveLength(10);
+    expect(TIMELINE_EVENT_KINDS).toHaveLength(10);
+    expect(UI_TIMELINE_EVENT_KINDS).toContain("tool_call");
+    expect(UI_TIMELINE_EVENT_KINDS).toContain("correlation");
+  });
+
+  it("has a human label for every one of them, with none left over", () => {
+    expect(Object.keys(KIND_LABELS).sort()).toEqual([...UI_TIMELINE_EVENT_KINDS].sort());
+    // KIND_LABELS is imported from untyped app.js; read it through a string
+    // index view so the loop variable's type does not have to be narrowed.
+    const labels = KIND_LABELS as Record<string, string | undefined>;
+    for (const kind of UI_TIMELINE_EVENT_KINDS) {
+      expect(typeof labels[kind], `no label for ${kind}`).toBe("string");
+      expect(labels[kind]).not.toBe("");
+    }
+  });
+
+  it("added no server-to-client frame type to carry them", () => {
+    // The whole reason these are timeline events and not frames of their own.
+    expect(SERVER_MESSAGE_TYPES).toHaveLength(5);
+    expect(SERVER_MESSAGE_TYPES).not.toContain("tool-call");
+    expect(SERVER_MESSAGE_TYPES).not.toContain("correlation");
+  });
+});
+
+describe("the reducer accepts both new kinds in the existing frame", () => {
+  for (const kind of ["tool_call", "correlation"]) {
+    it(`keeps a ${kind} event as itself rather than rewriting the kind`, () => {
+      const s = reduce(reduce(initialState(), opened()), kindEvent(kind, "body", null));
+      expect(s.timeline).toHaveLength(1);
+      expect(s.timeline[0].kind).toBe(kind);
+    });
+  }
+
+  it("keeps the meta object a tool call needs", () => {
+    const s = reduce(reduce(initialState(), opened()), toolEvent());
+    expect(s.timeline[0].meta.name).toBe("get_recent_deploys");
+    expect(s.timeline[0].meta.ok).toBe(true);
+  });
+
+  it("still normalises an eleventh, invented kind instead of throwing", () => {
+    const s = reduce(reduce(initialState(), opened()), kindEvent("tool_thought", "hm"));
+    expect(UI_TIMELINE_EVENT_KINDS).toContain(s.timeline[0].kind);
+    expect(s.timeline[0].body).toBe("hm");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The renderer is exhaustive over ten
+// ---------------------------------------------------------------------------
+
+describe("renderTimelineEvent is exhaustive over all ten kinds", () => {
+  for (const kind of UI_TIMELINE_EVENT_KINDS) {
+    it(`renders a ${kind} row tagged with its kind`, () => {
+      const html = renderTimelineEvent({
+        id: 1,
+        kind,
+        body: "something happened",
+        meta: null,
+        createdAt: 1_764_000_000_000
+      });
+      expect(typeof html).toBe("string");
+      expect(html).toContain(`data-kind="${kind}"`);
+      expect(html).toContain("event-time");
+    });
+  }
+
+  const hostile: unknown[] = [
+    { kind: "gossip", body: "x", meta: null, createdAt: 1 },
+    { kind: "tool_call", body: "x", meta: "not an object", createdAt: 1 },
+    { kind: "correlation", body: "x", meta: [], createdAt: 1 },
+    { kind: null, body: null, meta: null, createdAt: null },
+    {},
+    null,
+    undefined
+  ];
+
+  for (const [i, event] of hostile.entries()) {
+    it(`survives hostile event #${i} without throwing`, () => {
+      let html: unknown;
+      expect(() => {
+        html = renderTimelineEvent(event);
+      }).not.toThrow();
+      expect(typeof html).toBe("string");
+      expect(html as string).toContain("<li class=\"event\"");
+    });
+  }
+
+  it("renders a full timeline of every kind at once", () => {
+    let s = reduce(initialState(), opened());
+    for (const [i, kind] of UI_TIMELINE_EVENT_KINDS.entries()) {
+      s = reduce(s, kindEvent(kind, `event ${i}`, null, 100 + i));
+    }
+    const html = renderTimeline(s);
+    for (const kind of UI_TIMELINE_EVENT_KINDS) {
+      expect(html, `missing ${kind}`).toContain(`data-kind="${kind}"`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// tool_call: what the model decided to call, and what came back
+// ---------------------------------------------------------------------------
+
+describe("the five bound tool names", () => {
+  it("is the closed set, with a label for each", () => {
+    expect([...TOOL_NAMES].sort()).toEqual([
+      "escalate_severity",
+      "get_error_rate",
+      "get_queue_health",
+      "get_recent_deploys",
+      "search_past_incidents"
+    ]);
+    expect(Object.keys(TOOL_LABELS).sort()).toEqual([...TOOL_NAMES].sort());
+  });
+});
+
+describe("a tool_call row shows the decision the model made", () => {
+  it("names the tool, in the raw form a reviewer can grep for", () => {
+    const html = renderToolCall({ kind: "tool_call", body: "", meta: toolMeta() });
+    expect(html).toContain("get_recent_deploys");
+    expect(html).toContain('class="tool-name"');
+  });
+
+  it("shows the arguments it chose, as key/value pairs", () => {
+    const html = renderToolCall({ kind: "tool_call", body: "", meta: toolMeta() })!;
+    expect(html).toContain("service");
+    expect(html).toContain("checkout-api");
+    expect(html).toContain('class="tool-arg-key"');
+  });
+
+  it("shows whether it worked, encoded and not only printed", () => {
+    const ok = renderToolCall({ kind: "tool_call", body: "", meta: toolMeta() })!;
+    expect(ok).toContain('data-ok="true"');
+    expect(ok).toContain("ok");
+
+    const bad = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: toolMeta({ ok: false, result: '{"error":"no such service"}' })
+    })!;
+    expect(bad).toContain('data-ok="false"');
+    expect(bad).toContain("failed");
+  });
+
+  it("says only that it ran when the payload does not say whether it worked", () => {
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: "get_error_rate", arguments: {} }
+    })!;
+    expect(html).toContain('data-ok="unknown"');
+    expect(html).toContain("ran");
+  });
+
+  it("shows what came back", () => {
+    const html = renderToolCall({ kind: "tool_call", body: "", meta: toolMeta() })!;
+    expect(html).toContain("9f3a1c");
+  });
+
+  it("folds a long result away so several calls stay compact", () => {
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: toolMeta({ result: `{"deploys":[${'{"sha":"9f3a1c"},'.repeat(40)}]}` })
+    })!;
+    expect(html).toContain("<details");
+    expect(html).toContain("<summary");
+    expect(html).toContain("9f3a1c");
+    // One line closed, the whole thing open: the row cannot set its own height
+    // from the size of a tool result.
+    expect(html).toContain("tool-result-body");
+  });
+
+  it("does not repeat the prose body above a row that already says it", () => {
+    const s = reduce(reduce(initialState(), opened()), toolEvent());
+    const html = renderTimeline(s);
+    expect(html).toContain('class="tool-call"');
+    // The compact row replaces the paragraph; this is what stops five calls
+    // per incident from drowning the hypothesis and the draft.
+    expect(html).not.toContain('class="event-body"');
+  });
+
+  it("keeps the body when the meta could not be read, rather than showing nothing", () => {
+    const s = reduce(
+      reduce(initialState(), opened()),
+      kindEvent("tool_call", "the model asked for something this console cannot read", null)
+    );
+    const html = renderTimeline(s);
+    expect(html).toContain('class="event-body"');
+    expect(html).toContain("cannot read");
+  });
+
+  it("names the tool in the row header, using the human label", () => {
+    const label = eventKindLabel({ kind: "tool_call", body: "", meta: toolMeta() });
+    expect(label).toContain("Tool");
+    expect(label).toContain("Recent deploys");
+  });
+
+  it("caps how many arguments go on the line and counts the rest", () => {
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: toolMeta({ arguments: { a: 1, b: 2, c: 3, d: 4, e: 5 } })
+    })!;
+    expect(html).toContain("+2");
+  });
+
+  it("truncates a long argument instead of letting it set the row height", () => {
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: toolMeta({ arguments: { query: "x".repeat(400) } })
+    })!;
+    expect(html).toContain("…");
+    expect(html).not.toContain("x".repeat(200));
+  });
+});
+
+describe("a tool name outside the bound five still renders", () => {
+  it("renders it, marked, rather than crashing or dropping it", () => {
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: "page_the_cto", arguments: { who: "everyone" }, ok: false }
+    })!;
+    expect(html).toContain("page_the_cto");
+    expect(html).toContain('data-unknown-tool="true"');
+  });
+
+  it("gives it a readable label without inventing a bound one", () => {
+    expect(TOOL_NAMES).not.toContain("page_the_cto");
+    const label = eventKindLabel({ kind: "tool_call", body: "", meta: { name: "page_the_cto" } });
+    expect(label).toContain("page the cto");
+  });
+
+  it("cannot be fooled into reading a label off the prototype chain", () => {
+    for (const name of ["__proto__", "constructor", "toString", "hasOwnProperty"]) {
+      const html = renderToolCall({ kind: "tool_call", body: "", meta: { name, ok: true } });
+      expect(typeof html).toBe("string");
+      expect(html as string).toContain('class="tool-name"');
+      // A label read off the prototype would put "function" in the markup.
+      expect(html as string).not.toContain("function");
+    }
+  });
+});
+
+describe("normaliseToolCall reads a shape it was not promised", () => {
+  it("reads the assumed ToolResult shape", () => {
+    const call = normaliseToolCall({ kind: "tool_call", body: "", meta: toolMeta() })!;
+    expect(call.name).toBe("get_recent_deploys");
+    expect(call.known).toBe(true);
+    expect(call.ok).toBe(true);
+    expect(call.args.map((a: { key: string }) => a.key)).toContain("service");
+  });
+
+  const aliases: Array<[string, Record<string, unknown>]> = [
+    ["tool/args/output", { tool: "get_error_rate", args: { window: "15m" }, output: "4.2%" }],
+    ["toolName/input/response", { toolName: "get_queue_health", input: { q: "jobs" }, response: "ok" }],
+    ["tool_name/parameters/value", { tool_name: "get_error_rate", parameters: {}, value: "1%" }],
+    ["success instead of ok", { name: "get_error_rate", success: false, result: "boom" }],
+    ["status instead of ok", { name: "get_error_rate", status: "error", result: "boom" }],
+    ["an error field instead of ok", { name: "get_error_rate", error: "no such window" }]
+  ];
+
+  for (const [label, meta] of aliases) {
+    it(`reads ${label}`, () => {
+      const call = normaliseToolCall({ kind: "tool_call", body: "", meta })!;
+      expect(call).not.toBeNull();
+      expect(typeof call.name).toBe("string");
+      expect(renderToolCall({ kind: "tool_call", body: "", meta })).toContain("tool-name");
+    });
+  }
+
+  it("reads false out of success, status and error alike", () => {
+    for (const meta of [
+      { name: "get_error_rate", success: false },
+      { name: "get_error_rate", status: "failed" },
+      { name: "get_error_rate", error: "nope" }
+    ]) {
+      expect(normaliseToolCall({ kind: "tool_call", body: "", meta })!.ok).toBe(false);
+    }
+  });
+
+  it("finds a bound tool name in the body when there is no meta at all", () => {
+    const call = normaliseToolCall({
+      kind: "tool_call",
+      body: "Decided to call search_past_incidents next.",
+      meta: null
+    })!;
+    expect(call.name).toBe("search_past_incidents");
+    expect(call.known).toBe(true);
+  });
+
+  it("gives up and returns null rather than guessing", () => {
+    expect(normaliseToolCall({ kind: "tool_call", body: "no tool here", meta: null })).toBeNull();
+    expect(normaliseToolCall({ kind: "tool_call", body: "", meta: {} })).toBeNull();
+    expect(normaliseToolCall(null)).toBeNull();
+    expect(normaliseToolCall(undefined)).toBeNull();
+  });
+
+  it("never throws, whatever the meta is", () => {
+    const cyclic: Record<string, unknown> = { name: "get_error_rate", arguments: {} };
+    (cyclic.arguments as Record<string, unknown>).self = cyclic.arguments;
+    const metas: unknown[] = [
+      cyclic,
+      { name: 7, arguments: "nope", result: [], ok: "yes" },
+      { name: "get_error_rate", arguments: { a: { deeply: { nested: [1, 2, 3] } } } },
+      { name: "get_error_rate", result: { not: "a string" } },
+      [],
+      "a string",
+      42
+    ];
+    for (const [i, meta] of metas.entries()) {
+      expect(() => {
+        renderToolCall({ kind: "tool_call", body: "", meta });
+        normaliseToolCall({ kind: "tool_call", body: "", meta });
+      }, `meta #${i}`).not.toThrow();
+    }
+  });
+
+  it("escapes a hostile tool name, argument and result", () => {
+    const nasty = '<img src=x onerror="alert(1)">';
+    const html = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: nasty, arguments: { [nasty]: nasty }, result: nasty, ok: true }
+    })!;
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain('onerror="');
+    expect(html).toContain("&lt;img");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// correlation: this incident is part of something bigger
+// ---------------------------------------------------------------------------
+
+describe("a correlation row", () => {
+  it("keeps the commander's sentence as the body, unrewritten", () => {
+    const s = reduce(reduce(initialState(), opened()), correlationEvent());
+    const html = renderTimeline(s);
+    expect(html).toContain('data-kind="correlation"');
+    expect(html).toContain("both mention redis and timeout");
+  });
+
+  it("encodes the bound outcome as a data attribute", () => {
+    for (const outcome of FLEET_OUTCOMES) {
+      const html = renderTimelineEvent({
+        kind: "correlation",
+        body: "x",
+        meta: { outcome },
+        createdAt: 1
+      });
+      expect(html).toContain(`data-outcome="${outcome}"`);
+    }
+  });
+
+  it("knows the three bound outcomes and refuses a fourth", () => {
+    expect([...FLEET_OUTCOMES].sort()).toEqual(["correlated", "independent", "unavailable"]);
+    expect(normaliseCorrelation({ kind: "correlation", meta: { outcome: "vibes" } }).outcome).toBeNull();
+  });
+
+  it("reads correlated:true/false into the outcome when no outcome is given", () => {
+    expect(normaliseCorrelation({ kind: "correlation", meta: { correlated: true } }).outcome).toBe(
+      "correlated"
+    );
+    expect(normaliseCorrelation({ kind: "correlation", meta: { correlated: false } }).outcome).toBe(
+      "independent"
+    );
+  });
+
+  it("shows which incidents were tied together", () => {
+    const html = renderTimelineEvent({
+      kind: "correlation",
+      body: "tied",
+      meta: correlationMeta(),
+      createdAt: 1
+    });
+    expect(html).toContain(INC);
+    expect(html).toContain(OTHER);
+    expect(html).toContain('class="fleet-link"');
+  });
+
+  it("does not list the parent twice as its own relation", () => {
+    const link = normaliseCorrelation({
+      kind: "correlation",
+      meta: { parentId: INC, relatedIncidentIds: [INC, OTHER] }
+    });
+    expect(link.parentId).toBe(INC);
+    expect(link.related).toEqual([OTHER]);
+  });
+
+  it("reads snake_case and a lone string as readily as the assumed shape", () => {
+    const link = normaliseCorrelation({
+      kind: "correlation",
+      meta: { parent_id: INC, related_incident_ids: OTHER }
+    });
+    expect(link.parentId).toBe(INC);
+    expect(link.related).toEqual([OTHER]);
+  });
+
+  it("never throws, whatever the meta is", () => {
+    for (const meta of [null, undefined, [], "x", 1, { relatedIncidentIds: [1, null, {}] }]) {
+      expect(() => normaliseCorrelation({ kind: "correlation", body: "x", meta })).not.toThrow();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The fleet panel
+// ---------------------------------------------------------------------------
+
+describe("GET /api/fleet, as this console asks for it", () => {
+  it("polls the bound route on a sensible interval", () => {
+    expect(FLEET_URL).toBe("/api/fleet");
+    expect(FLEET_POLL_MS).toBeGreaterThanOrEqual(5_000);
+    expect(FLEET_POLL_MS).toBeLessThanOrEqual(60_000);
+  });
+});
+
+describe("the fleet panel renders the commander's view", () => {
+  it("reads the assumed shape: open incidents and correlations", () => {
+    const fleet = normaliseFleet(FLEET_BODY);
+    expect(fleet.ok).toBe(true);
+    expect(fleet.incidents).toHaveLength(2);
+    expect(fleet.correlations).toHaveLength(1);
+    expect(fleet.incidents[1]!.room).toBe("payments");
+    expect(fleet.correlations[0]!.incidentIds).toEqual([INC, OTHER]);
+  });
+
+  it("validates severity and status against the bound sets", () => {
+    const fleet = normaliseFleet({
+      incidents: [{ incidentId: "a", room: "r", title: "t", severity: "sev9", status: "on_fire" }]
+    });
+    expect(fleet.incidents[0]!.severity).toBeNull();
+    expect(fleet.incidents[0]!.status).toBeNull();
+  });
+
+  it("says, in one sentence, that this incident is part of something bigger", () => {
+    const html = renderFleetPanel(withFleet());
+    expect(html).toMatch(/part of something bigger/i);
+    expect(fleetPanelHidden(withFleet())).toBe(false);
+  });
+
+  it("lists the other room's open incident and not this room's own", () => {
+    const model = fleetModel(withFleet());
+    expect(model.elsewhere).toHaveLength(1);
+    expect(model.elsewhere[0].incidentId).toBe(OTHER);
+    expect(model.rooms).toEqual(["payments"]);
+    expect(renderFleetPanel(withFleet())).toContain("payments");
+  });
+
+  it("leaves a terminal incident out of the open set", () => {
+    const model = fleetModel(
+      withFleet({
+        incidents: [{ incidentId: OTHER, room: "payments", title: "done", status: "published" }]
+      })
+    );
+    expect(model.elsewhere).toEqual([]);
+  });
+
+  it("marks this incident as correlated only when it is actually in the group", () => {
+    expect(fleetModel(withFleet()).correlated).toBe(true);
+    const notMine = withFleet({
+      ...FLEET_BODY,
+      correlations: [{ correlated: true, parentId: "inc_zzz", relatedIncidentIds: ["inc_yyy"] }]
+    });
+    expect(fleetModel(notMine).correlated).toBe(false);
+    expect(fleetModel(notMine).others).toHaveLength(1);
+  });
+
+  it("drops a verdict of independent rather than showing a non-event", () => {
+    const fleet = normaliseFleet({
+      correlations: [{ correlated: false, parentId: INC, relatedIncidentIds: [OTHER] }]
+    });
+    expect(fleet.correlations).toEqual([]);
+  });
+
+  it("surfaces a correlation that arrived over the socket, with no poll at all", () => {
+    // The live route: the existing timeline-event frame, no fleet poll.
+    const s = reduce(reduce(initialState(), opened()), correlationEvent());
+    expect(s.fleet).toBeNull();
+    const model = fleetModel(s);
+    expect(model.live).toHaveLength(1);
+    expect(model.correlated).toBe(true);
+    expect(fleetPanelHidden(s)).toBe(false);
+    expect(renderFleetPanel(s)).toMatch(/part of something bigger/i);
+  });
+
+  it("escapes a hostile room name and note", () => {
+    const nasty = '<img src=x onerror="alert(1)">';
+    const html = renderFleetPanel(
+      withFleet({
+        incidents: [{ incidentId: OTHER, room: nasty, title: nasty, status: "triaging" }],
+        correlations: [{ correlated: true, parentId: INC, relatedIncidentIds: [nasty], note: nasty }]
+      })
+    );
+    expect(html).not.toContain("<img");
+    expect(html).not.toContain('onerror="');
+    expect(html).toContain("&lt;img");
+  });
+});
+
+describe("the fleet panel stays out of the way when there is nothing to show", () => {
+  it("renders nothing at all before any poll has succeeded", () => {
+    expect(renderFleetPanel(initialState())).toBe("");
+    expect(fleetPanelHidden(initialState())).toBe(true);
+  });
+
+  it("renders nothing when this is the only room with an incident", () => {
+    const only = withFleet({
+      incidents: [FLEET_BODY.incidents[0]],
+      correlations: []
+    });
+    expect(renderFleetPanel(only)).toBe("");
+    expect(fleetPanelHidden(only)).toBe(true);
+  });
+
+  it("renders nothing on an empty fleet view", () => {
+    for (const payload of [{ incidents: [], correlations: [] }, { incidents: [] }, []]) {
+      const s = withFleet(payload);
+      expect(normaliseFleet(payload).ok).toBe(true);
+      expect(renderFleetPanel(s), JSON.stringify(payload)).toBe("");
+      expect(fleetPanelHidden(s)).toBe(true);
+    }
+  });
+
+  it("does not shout an unreadable fleet view at an operator mid-incident", () => {
+    // ok:false is a developer's problem; it goes to the console, not the screen.
+    const s = withFleet({ totally: "unexpected" });
+    expect(s.fleet.ok).toBe(false);
+    expect(s.fleet.error).toBeTruthy();
+    expect(renderFleetPanel(s)).toBe("");
+    expect(fleetPanelHidden(s)).toBe(true);
+  });
+});
+
+describe("normaliseFleet tolerates a shape it was never promised", () => {
+  const alternatives: Array<[string, unknown]> = [
+    ["reports/links", { reports: FLEET_BODY.incidents, links: FLEET_BODY.correlations }],
+    ["open/groups", { open: FLEET_BODY.incidents, groups: FLEET_BODY.correlations }],
+    ["openIncidents", { openIncidents: FLEET_BODY.incidents }],
+    ["open_incidents", { open_incidents: FLEET_BODY.incidents }],
+    ["a bare array of incidents", FLEET_BODY.incidents],
+    ["snake_case fields", {
+      incidents: [
+        {
+          incident_id: OTHER,
+          room: "payments",
+          title: "card auth timeouts",
+          severity: "sev2",
+          status: "triaging",
+          opened_at: 1_764_000_000_500
+        }
+      ]
+    }],
+    ["a lone verdict rather than a list", {
+      incidents: [],
+      correlation: { correlated: true, parentId: INC, relatedIncidentIds: [OTHER] }
+    }]
+  ];
+
+  for (const [label, payload] of alternatives) {
+    it(`reads ${label}`, () => {
+      const fleet = normaliseFleet(payload);
+      expect(fleet.ok, label).toBe(true);
+      expect(Array.isArray(fleet.incidents)).toBe(true);
+      expect(Array.isArray(fleet.correlations)).toBe(true);
+      expect(fleet.incidents.length + fleet.correlations.length).toBeGreaterThan(0);
+    });
+  }
+
+  const malformed: unknown[] = [
+    null,
+    undefined,
+    "",
+    "not json at all",
+    0,
+    42,
+    true,
+    {},
+    { incidents: "nope" },
+    { incidents: {} },
+    { correlations: "nope" },
+    { totally: "unexpected" },
+    { error: { code: "UPSTREAM_FAILED", message: "the commander is unreachable" } },
+    [[]],
+    [null, 3, "x"],
+    { incidents: [null, 3, "x", {}, []] },
+    { incidents: [{ incidentId: 7 }] },
+    { correlations: [null, {}, { parentId: 7 }] },
+    { incidents: [{ incidentId: "a", room: "r", title: "t", openedAt: "not a number" }] }
+  ];
+
+  for (const [i, payload] of malformed.entries()) {
+    it(`never throws on malformed payload #${i}`, () => {
+      let fleet: ReturnType<typeof normaliseFleet>;
+      expect(() => {
+        fleet = normaliseFleet(payload);
+      }, JSON.stringify(payload) ?? String(payload)).not.toThrow();
+      expect(Array.isArray(fleet!.incidents)).toBe(true);
+      expect(Array.isArray(fleet!.correlations)).toBe(true);
+      expect(typeof fleet!.ok).toBe("boolean");
+
+      // And it must still render, and render to nothing rather than to junk.
+      const s = setFleet(reduce(initialState(), opened()), payload);
+      let html: unknown;
+      expect(() => {
+        html = renderFleetPanel(s);
+      }).not.toThrow();
+      expect(typeof html).toBe("string");
+    });
+  }
+
+  it("reports the bound error body as unreadable rather than rendering it", () => {
+    const fleet = normaliseFleet({
+      error: { code: "UPSTREAM_FAILED", message: "the commander is unreachable" }
+    });
+    expect(fleet.ok).toBe(false);
+    expect(fleet.error).toContain("UPSTREAM_FAILED");
+    expect(fleet.incidents).toEqual([]);
+  });
+
+  it("drops an incident with nothing to identify it by", () => {
+    expect(normaliseFleet({ incidents: [{ room: "payments" }] }).incidents).toEqual([]);
+  });
+
+  it("drops a correlation that names no incident", () => {
+    expect(normaliseFleet({ correlations: [{ correlated: true, note: "something" }] }).correlations)
+      .toEqual([]);
+  });
+});
+
+describe("setFleet is a pure transition like setConnection", () => {
+  it("does not mutate the state it was given", () => {
+    const before = reduce(initialState(), opened());
+    const snapshot = JSON.stringify(before);
+    setFleet(before, FLEET_BODY);
+    setFleet(before, { junk: true });
+    setFleet(before, null);
+    expect(JSON.stringify(before)).toBe(snapshot);
+  });
+
+  it("leaves the rest of the state alone", () => {
+    const before = atGate();
+    const after = setFleet(before, FLEET_BODY);
+    expect(after.incidentId).toBe(before.incidentId);
+    expect(after.timeline).toBe(before.timeline);
+    expect(isAwaitingApproval(after)).toBe(true);
+  });
+
+  it("starts out with no fleet view, which is what keeps the panel hidden", () => {
+    expect(initialState().fleet).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Small helpers the rows depend on
+// ---------------------------------------------------------------------------
+
+describe("truncate and collapseWhitespace", () => {
+  it("shortens with an ellipsis only when it has to", () => {
+    expect(truncate("short", 20)).toBe("short");
+    expect(truncate("x".repeat(30), 10)).toHaveLength(10);
+    expect(truncate("x".repeat(30), 10).endsWith("…")).toBe(true);
+    expect(truncate(null)).toBe("");
+    expect(truncate(undefined)).toBe("");
+  });
+
+  it("puts a multi-line result onto one line", () => {
+    expect(collapseWhitespace("a\n  b\t\tc  ")).toBe("a b c");
+    expect(collapseWhitespace(null)).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The page, with the fleet panel in it
+// ---------------------------------------------------------------------------
+
+describe("the page the Worker serves, with the fleet panel", () => {
+  it("ships the fleet panel hidden, so an idle console says nothing", async () => {
+    const res = await SELF.fetch("https://example.com/");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+
+    expect(html).toContain(`id="${IDS.fleetPanel}"`);
+    expect(html).toContain(`id="${IDS.fleetBody}"`);
+    // The element is in the markup but hidden: renderFleetPanel() is what
+    // reveals it, and only when there is something to reveal.
+    const panel = html.slice(html.indexOf(`id="${IDS.fleetPanel}"`));
+    expect(panel.slice(0, panel.indexOf(">") + 1)).toContain("hidden");
+
+    // The six step slots and both approval controls are still there.
+    expect(stepsIn(html)).toEqual([...UI_WORKFLOW_STEPS]);
+    expect(html).toContain(`id="${IDS.approveButton}"`);
+    expect(html).toContain(`id="${IDS.rejectButton}"`);
+  });
+
+  it("styles both new event kinds rather than leaving them unencoded", async () => {
+    const res = await SELF.fetch("https://example.com/styles.css");
+    expect(res.status).toBe(200);
+    const css = await res.text();
+    for (const kind of UI_TIMELINE_EVENT_KINDS) {
+      expect(css, `no styling for ${kind}`).toContain(`data-kind="${kind}"`);
+    }
+    // No framework, no CDN, no external font - still true.
+    expect(css).not.toContain("http://");
+    expect(css).not.toContain("https://");
+    expect(css).not.toContain("@import");
+    // And reduced motion is still respected.
+    expect(css).toContain("prefers-reduced-motion");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// GET /api/fleet, as src/fleet actually answers it
+//
+// Written against the ASSUMED shape above, then checked against the real one
+// once src/fleet/ landed. The real `FleetView` (src/fleet/store.ts) differs in
+// two ways that mattered and are now covered here: the incident list is called
+// `openIncidents`, and a correlation is a parent/child PAIR carrying
+// `childId` and `sharedKeywords` rather than a verdict carrying
+// `relatedIncidentIds` and a note.
+// ---------------------------------------------------------------------------
+
+/**
+ * VERIFIED against FleetView / FleetIncidentSummary / FleetCorrelationLink in
+ * src/fleet/store.ts, which src/index.ts returns unwrapped from
+ * `GET /api/fleet` via `commander.getFleetView()`.
+ */
+const VERIFIED_FLEET_VIEW = {
+  generatedAt: 1_764_000_003_000,
+  rooms: [
+    { room: "default", openIncidents: 1 },
+    { room: "payments", openIncidents: 1 }
+  ],
+  openIncidents: [
+    {
+      incidentId: INC,
+      room: "default",
+      title: "checkout-api p99 at 4s",
+      severity: "sev1",
+      status: "triaging",
+      keywords: "checkout redis timeout deploy",
+      openedAt: 1_764_000_000_000
+    },
+    {
+      incidentId: OTHER,
+      room: "payments",
+      title: "card authorisation timeouts",
+      severity: "sev2",
+      status: "triaging",
+      keywords: "card redis timeout",
+      openedAt: 1_764_000_000_500
+    }
+  ],
+  correlations: [
+    {
+      parentId: INC,
+      childId: OTHER,
+      sharedKeywords: ["redis", "timeout"],
+      drawnAt: 1_764_000_001_000
+    }
+  ]
+};
+
+describe("the real FleetView from src/fleet/store.ts", () => {
+  it("reads openIncidents as the open set", () => {
+    const fleet = normaliseFleet(VERIFIED_FLEET_VIEW);
+    expect(fleet.ok).toBe(true);
+    expect(fleet.incidents).toHaveLength(2);
+    expect(fleet.incidents.map((i: { incidentId: string | null }) => i.incidentId)).toEqual([INC, OTHER]);
+    expect(fleet.incidents[1]!.room).toBe("payments");
+    expect(fleet.incidents[1]!.severity).toBe("sev2");
+    expect(fleet.incidents[1]!.openedAt).toBe(1_764_000_000_500);
+  });
+
+  it("reads a correlation stated as a parent/child pair, not as a group", () => {
+    // This is the one that caught a real gap: a reader that only knew
+    // `relatedIncidentIds` found the parent and lost the child entirely.
+    const [link] = normaliseFleet(VERIFIED_FLEET_VIEW).correlations;
+    // Destructured out of an array, so the type is optional; the assertion
+    // below is the point of the test and would fail loudly if it were absent.
+    if (!link) throw new Error("expected one correlation");
+    expect(link.parentId).toBe(INC);
+    expect(link.related).toEqual([OTHER]);
+    expect(link.incidentIds).toEqual([INC, OTHER]);
+  });
+
+  it("reads the shared keywords the tie was drawn on", () => {
+    const [link] = normaliseFleet(VERIFIED_FLEET_VIEW).correlations;
+    if (!link) throw new Error("expected one correlation");
+    expect(link.keywords).toEqual(["redis", "timeout"]);
+  });
+
+  it("reads keywords given as the bound space-separated string too", () => {
+    const link = normaliseCorrelation({
+      kind: "correlation",
+      meta: { parentId: INC, childId: OTHER, keywords: "redis  timeout deploy" }
+    });
+    expect(link.keywords).toEqual(["redis", "timeout", "deploy"]);
+  });
+
+  it("does not mistake a pair with no verdict field for an independent one", () => {
+    // FleetCorrelationLink carries no `correlated` flag - its existence IS the
+    // verdict. A reader that required the flag would drop every real tie.
+    const [link] = normaliseFleet(VERIFIED_FLEET_VIEW).correlations;
+    if (!link) throw new Error("expected one correlation");
+    expect(link.outcome).toBeNull();
+    expect(normaliseFleet(VERIFIED_FLEET_VIEW).correlations).toHaveLength(1);
+  });
+
+  it("shows the whole thing: the sentence, the pair, the evidence, the other room", () => {
+    const s = setFleet(reduce(initialState(), opened()), VERIFIED_FLEET_VIEW);
+    const html = renderFleetPanel(s);
+
+    expect(fleetPanelHidden(s)).toBe(false);
+    expect(html).toMatch(/part of something bigger/i);
+    expect(html).toContain(INC);
+    expect(html).toContain(OTHER);
+    expect(html).toContain("redis");
+    expect(html).toContain("timeout");
+    // The other room's open incident, and not this room's own.
+    expect(html).toContain("payments");
+    expect(html).toContain("card authorisation timeouts");
+    expect(html).not.toContain("checkout-api p99");
+  });
+
+  it("counts rooms from the open set without needing the rooms summary", () => {
+    const model = fleetModel(setFleet(reduce(initialState(), opened()), VERIFIED_FLEET_VIEW));
+    expect(model.rooms).toEqual(["payments"]);
+    expect(model.elsewhere).toHaveLength(1);
+  });
+
+  it("goes quiet when the commander has only this room open", () => {
+    const s = setFleet(reduce(initialState(), opened()), {
+      generatedAt: 1,
+      rooms: [{ room: "default", openIncidents: 1 }],
+      openIncidents: [VERIFIED_FLEET_VIEW.openIncidents[0]],
+      correlations: []
+    });
+    expect(renderFleetPanel(s)).toBe("");
+    expect(fleetPanelHidden(s)).toBe(true);
+  });
+
+  it("goes quiet on the empty view the commander answers on a calm day", () => {
+    const s = setFleet(reduce(initialState(), opened()), {
+      generatedAt: 1,
+      rooms: [],
+      openIncidents: [],
+      correlations: []
+    });
+    expect(s.fleet.ok).toBe(true);
+    expect(renderFleetPanel(s)).toBe("");
+    expect(fleetPanelHidden(s)).toBe(true);
+  });
+});
+
+describe("the tool_call meta this console expects", () => {
+  it("is ToolResult, which src/llm/tool-loop.ts is declared to record", () => {
+    // VERIFIED to the type, not to an emitted event: nothing writes a tool_call
+    // timeline event yet (the lead owns src/agent and src/workflow), so the
+    // mapping from `ToolResult` onto `event.meta` is still an assumption. What
+    // IS verified is that the loop produces ToolResult - `{name, arguments,
+    // result, ok}` - which is the shape read first here.
+    const call = normaliseToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: "search_past_incidents", arguments: { query: "redis timeout" }, result: "[]", ok: true }
+    })!;
+    expect(call.name).toBe("search_past_incidents");
+    expect(call.known).toBe(true);
+    expect(call.ok).toBe(true);
+    expect(call.result).toBe("[]");
+  });
+
+  it("renders every one of the five bound tools", () => {
+    for (const name of TOOL_NAMES) {
+      const html = renderToolCall({
+        kind: "tool_call",
+        body: "",
+        meta: { name, arguments: { a: 1 }, result: "ok", ok: true }
+      })!;
+      expect(html, name).toContain(name);
+      expect(html, name).not.toContain('data-unknown-tool="true"');
+      expect(eventKindLabel({ kind: "tool_call", body: "", meta: { name } })).toContain(
+        (TOOL_LABELS as Record<string, string>)[name]
+      );
+    }
+  });
+
+  it("keeps a short result on the line and folds a long one away", () => {
+    const short = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: "get_error_rate", result: "4.2%", ok: true }
+    })!;
+    expect(short).toContain("4.2%");
+    expect(short).not.toContain("<details");
+
+    const long = renderToolCall({
+      kind: "tool_call",
+      body: "",
+      meta: { name: "get_error_rate", result: "x".repeat(400), ok: true }
+    })!;
+    expect(long).toContain("<details");
+    expect(long).toContain("\u2026");
   });
 });

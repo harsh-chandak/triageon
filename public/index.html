@@ -68,6 +68,31 @@
       <!-- Right: workflow progress and the human approval gate          -->
       <!-- ------------------------------------------------------------- -->
       <aside class="panel panel-workflow" aria-labelledby="workflow-heading">
+        <!--
+          The fleet panel: other rooms' open incidents, and any correlation the
+          incident commander has drawn that involves this one.
+
+          It ships `hidden` and renderFleetPanel() keeps it that way until there
+          is genuinely something to show. During an incident, a panel insisting
+          on its own existence with nothing in it is worse than no panel, so the
+          element is hidden outright rather than emptied. When it does appear it
+          is the FIRST thing in the right rail, above the step list, because
+          "this is part of something bigger" outranks "step 3 is running".
+        -->
+        <section
+          id="fleet-panel"
+          class="fleet"
+          data-correlated="false"
+          aria-labelledby="fleet-heading"
+          hidden
+        >
+          <div class="panel-head">
+            <h2 id="fleet-heading" class="panel-title">Fleet</h2>
+            <span class="panel-note">all rooms</span>
+          </div>
+          <div id="fleet-body" class="fleet-body" aria-live="polite"></div>
+        </section>
+
         <div class="panel-head">
           <h2 id="workflow-heading" class="panel-title">Triage workflow</h2>
           <span class="panel-note">6 steps</span>
