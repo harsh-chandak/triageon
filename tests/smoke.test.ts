@@ -49,7 +49,12 @@ describe("worker shell", () => {
   it("boots the Durable Object with working sqlite", async () => {
     const stub = env.IncidentAgent.get(env.IncidentAgent.idFromName("smoke"));
     const rows = await runInDurableObject(stub, (instance) => {
-      const sql = (instance as unknown as { sql: <T>(s: TemplateStringsArray, ...v: unknown[]) => T[] }).sql;
+      // `sql` must stay bound: the SDK implements it as a class method that
+      // reads this.ctx.storage, so calling it detached from the instance throws.
+      const agent = instance as unknown as {
+        sql: <T>(s: TemplateStringsArray, ...v: unknown[]) => T[];
+      };
+      const sql = agent.sql.bind(agent);
       sql`CREATE TABLE IF NOT EXISTS smoke (a INTEGER)`;
       sql`INSERT INTO smoke (a) VALUES (${7})`;
       return sql<{ a: number }>`SELECT a FROM smoke`;
