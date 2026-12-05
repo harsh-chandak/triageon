@@ -22,13 +22,18 @@ you ─▶ "checkout p99 is 4s, 502s climbing since 14:10"
        │    classifies title + severity with Llama 3.3,
        │    starts the triage workflow
        │
+       ├─ IncidentCommander (a second Durable Object, above every room)
+       │    correlates this incident with others open elsewhere
+       │
        ├─ TriageWorkflow (Cloudflare Workflow) — durable, survives eviction
        │    1. collect-signals    gather the incident's signals   (seeded fixture — see below)
-       │    2. recall-similar     search past incidents in SQLite
-       │    3. draft-hypothesis   Llama 3.3, given the report AND what it recalled
+       │    2. recall-similar     semantic search (Vectorize), keyword scan as fallback
+       │    3. draft-hypothesis   a TOOL LOOP: Llama 3.3 picks which tools to call
        │    4. draft-update       Llama 3.3 drafts the customer-facing status update
        │    5. await-approval     ⏸  parks here. indefinitely. waiting for a human.
        │    6. publish            only after you approve
+       │
+       │  …and if nobody answers step 5, a scheduled task escalates the severity.
        │
        └─▶ browser gets every step on both edges over the agent WebSocket
 ```
@@ -46,6 +51,62 @@ Object — a Durable Object's SQLite is per instance, so one instance per incide
 would mean every incident started with an empty memory.
 
 ---
+
+## What the agent decides for itself
+
+Step 3 is not a prompt, it is a loop. The model is given five tools and chooses
+which to call:
+
+| tool | what it reads |
+|---|---|
+| `get_error_rate` | error-rate and exception signals |
+| `get_queue_health` | queue depth, consumer health, retries |
+| `get_recent_deploys` | what shipped recently |
+| `search_past_incidents` | this room's memory |
+| `escalate_severity` | raises severity, and can only raise it |
+
+Capped at four model turns, and the last turn is made with **no tools offered** —
+otherwise a model can end a triage having only ever called tools and never
+answered. Every call it makes is written to the timeline, so you can see what
+the agent chose to look at, not just what it concluded.
+
+`escalate_severity` can only move severity up. A tool that could lower it would
+let a model talk an incident quieter, which is the one direction nobody should
+be able to take without a person.
+
+### Recall by meaning, not by shared words
+
+`recall-similar` embeds the report with `@cf/baai/bge-base-en-v1.5` and queries
+Vectorize. The keyword scan is still there underneath, as the fallback: embeddings
+need a network and a remote binding, and on the free plan "the daily Workers AI
+allocation is spent" is an operating condition rather than a hypothetical. A
+semantic failure degrades the step and is written to the timeline; it never
+fails the triage.
+
+### A commander that sees every room
+
+`IncidentCommander` is a second Durable Object sitting above the rooms. Each room
+reports an incident to it twice — when it opens and when it ends — and it ties
+incidents together when they share at least two recall keywords and opened within
+fifteen minutes of each other.
+
+The rule is deterministic and spends no neurons. A correlation a model invented
+could not be explained to the person being paged at 3am, and the console shows
+the shared keywords so anyone can check the arithmetic.
+
+It is deliberately **not** a dependency. The reports are fire-and-forget; an
+unreachable commander is recorded in the timeline as `unavailable` and the triage
+carries on. Making every room's triage wait on one shared Durable Object would be
+the opposite of what a supervisor is for.
+
+### A gate nobody answers is its own outage
+
+An incident left in `awaiting_approval` climbs the severity ladder on a timer —
+one level every ten minutes, at most twice, never past sev1. The schedule lives
+in the Agent's SQLite and survives Durable Object eviction, and elapsed time is
+measured from when the incident entered the gate and never reset, so a tick
+delayed by eviction still sees the whole debt instead of forgiving the time the
+object spent asleep.
 
 ## The four components the assignment asked for
 
@@ -142,13 +203,28 @@ browser:
   different signal bundle and getting a different diagnosis, which is how the
   bundle-selection bug below was found.
 
-Two bugs only the deployed app could show, both now fixed and covered by tests:
-the Workers AI response shape described at the end of this file, and
-`collect-signals` taking the *first* signal bundle that shared any word with
-the report rather than the best-matching one — so a payments-webhook backlog
-matched the checkout bundle on the single word "payment" and the triage
-confidently blamed a checkout deploy. Every bundle matched something, so
-nothing was empty and no test failed.
+The upgrades were verified the same way, in the browser against the live app:
+the model choosing three tools and saying in its hypothesis that `get_error_rate`
+returned nothing; those calls rendered in the timeline with their arguments and
+outcomes; and two incidents in different rooms correlated on five shared
+keywords, with the fleet panel reading "This incident is part of something
+bigger" and naming the parent.
+
+Four bugs only the deployed app could show, all now fixed and covered by tests:
+the Workers AI response shape described at the end of this file;
+`collect-signals` taking the *first* signal bundle that shared any word with the
+report rather than the best-matching one — so a payments-webhook backlog matched
+the checkout bundle on the single word "payment" and the triage confidently
+blamed a checkout deploy; a tool whose answer was empty saying nothing about
+being empty, so the model spent all four turns asking the same three tools again
+(twelve calls where three would do); and the plural stemmer turning "redis" into
+"redi", which still matched correctly but put a keyword in the console that no
+human would recognise as the thing they typed.
+
+Every one of them was invisible to a green test suite, and three of the four
+were invisible because the test doubles were *better behaved than reality*: a
+scripted model always returns a string, always answers, and never asks the same
+question twice.
 
 ## What is stubbed, and what is not
 
@@ -205,6 +281,21 @@ Object RPC boundary, so the agent's refusal path had to become a returned union
 instead of a thrown error. `DESIGN.md` shows both, with the rationale.
 
 The gate that enforced this is [concord-engine](https://www.npmjs.com/package/concord-engine).
+
+The upgrades were built the same way, as a second contract bound on top of the
+first: 24 more decisions, checked against the 45 already in force, none of which
+contradicted one. Four more modules were then built in parallel against a system
+that was already running.
+
+One honest number, because the tool reports it and flattering it would be the
+opposite of the point. Its own cost report says briefing the four workers cost
+**210% more** than handing each of them the whole contract would have. With 82
+decisions accumulated across both contracts, every brief carries all of them,
+and on a contract this size the briefing boilerplate outweighs the saving. The
+isolation still bought something real — no worker could reason about work it had
+not been given — but on this project it did not buy tokens, and the README that
+claimed otherwise would be the kind of unsourced number this whole approach
+exists to avoid.
 
 ### Where that worked, and where it didn't
 
@@ -267,6 +358,20 @@ written:
   OpenAI-shaped chat completion), falls back to `response` as a string, and
   re-serialises it when it is an object. `tests/llm.test.ts` covers all four
   shapes.
+- **Workers AI function calling uses Cloudflare's flat tool shape**
+  (`{name, description, parameters}`), not OpenAI's
+  `{type:"function", function:{...}}` wrapper, and `arguments` comes back
+  already parsed rather than as a JSON string. A tool result is fed back as two
+  messages — an `assistant` turn echoing the call, then a `role: "tool"` turn —
+  with no `tool_call_id` anywhere in the documented shape.
+- **Vectorize is available on the Workers Free plan**: 30 million queried vector
+  dimensions a month, 5 million stored, 100 indexes. The docs state what the
+  allocation is but not what happens on Free when you exceed it — Workers AI
+  fails closed; Vectorize is undocumented on that point.
+- **`returnMetadata` and `filter` exist on `VectorizeQueryOptions`** in the
+  generated runtime types even though the docs pages do not show them. Metadata
+  filtering needs a metadata index created with the index, so this one
+  over-fetches by one and drops the current incident in the isolate instead.
 - `@cloudflare/vitest-pool-workers` has been renamed to
   `@cloudflare/vitest-plugin` and no longer receives updates. The new package is
   a Vite plugin (`cloudflareTest`), not a config wrapper, and it pins the
