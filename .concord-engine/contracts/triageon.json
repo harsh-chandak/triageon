@@ -7,7 +7,7 @@
       "IncidentAgent (Durable Object via the agents SDK) owning incident state, timeline and recall memory in SQLite",
       "TriageWorkflow (AgentWorkflow) running collect-signals, recall-similar, draft-hypothesis, draft-update, await-approval, publish",
       "Workers AI Llama 3.3 behind an injectable model seam so the suite runs with no Cloudflare credentials",
-      "Vitest suite on @cloudflare/vitest-pool-workers covering the Durable Object, the Workflow via introspection, and the served page",
+      "Vitest suite on @cloudflare/vitest-plugin covering the Durable Object, the Workflow via introspection, and the served page",
       "README and a DESIGN.md generated from this decision log"
     ],
     "out": [

@@ -1,0 +1,238 @@
+# triageon
+
+An on-call triage agent on Cloudflare. You paste what you are seeing into a chat
+box; it opens an incident, works the triage as a sequence of durable steps, and
+**stops and waits for a human** before it publishes anything. It remembers the
+incidents it has already seen, and uses them on the next one.
+
+Built on Workers AI (Llama 3.3), Durable Objects, Workflows and Workers static
+assets.
+
+---
+
+## What it actually does
+
+```
+you ─▶ "checkout p99 is 4s, 502s climbing since 14:10"
+       │
+       ├─ IncidentAgent (Durable Object)
+       │    mints inc_…, writes the timeline to its own SQLite,
+       │    classifies title + severity with Llama 3.3,
+       │    starts the triage workflow
+       │
+       ├─ TriageWorkflow (Cloudflare Workflow) — durable, survives eviction
+       │    1. collect-signals    gather the incident's signals   (seeded fixture — see below)
+       │    2. recall-similar     search past incidents in SQLite
+       │    3. draft-hypothesis   Llama 3.3, given the report AND what it recalled
+       │    4. draft-update       Llama 3.3 drafts the customer-facing status update
+       │    5. await-approval     ⏸  parks here. indefinitely. waiting for a human.
+       │    6. publish            only after you approve
+       │
+       └─▶ browser gets every step on both edges over the agent WebSocket
+```
+
+The interesting part is step 5. The workflow is not polling or holding a request
+open — it is parked in durable storage. The Durable Object can be evicted, the
+Worker redeployed, and the instance is still sitting at `await-approval` waiting
+for `approveWorkflow()`. Approve it an hour later and it resumes at step 6 with
+the drafted update intact.
+
+Step 2 is the other one. Recall is not decoration: the hypothesis prompt is given
+the incidents it found, so the same report produces a different hypothesis once
+the agent has history. That is why all incidents in a room share one Durable
+Object — a Durable Object's SQLite is per instance, so one instance per incident
+would mean every incident started with an empty memory.
+
+---
+
+## The four components the assignment asked for
+
+| Required | Here | Why it is load-bearing, not bolted on |
+|---|---|---|
+| **LLM** | Workers AI, `@cf/meta/llama-3.3-70b-instruct-fp8-fast` | Classification, keyword extraction, hypothesis and the status update. Behind a one-method seam (`TriageModel`) so the suite runs with no account. |
+| **Workflow / coordination** | Cloudflare Workflows via the Agents SDK's `AgentWorkflow` | Six durable steps with a human gate in the middle. A plain request/response handler cannot park for an hour and come back. |
+| **User input** | Chat page over the agent WebSocket, plus a JSON API | Served from the same Worker by the `ASSETS` binding. No build step. |
+| **Memory / state** | Durable Object SQLite — timeline, incidents, recall memory | Read back into the prompt at step 2, which changes the output. Remove it and the triage gets worse, which is the test of whether memory is real. |
+
+---
+
+## Running it
+
+```bash
+npm install
+npm test          # the whole suite, offline, no Cloudflare account needed
+npm run typecheck
+```
+
+The test suite is deliberately runnable on a fresh clone with no Cloudflare
+account, no `wrangler login` and no network. Workers AI has no local
+implementation — the `AI` binding always reaches remote infrastructure, and can
+consume your free allocation even under `wrangler dev` — so inference sits behind
+`TriageModel` and every test injects a scripted model instead. `remoteBindings`
+is off in `vitest.config.ts` for the same reason.
+
+The Workflow tests are not mocks of a workflow. They drive the real Workflow
+through `introspectWorkflowInstance` from `cloudflare:test`, stub the steps, park
+the instance at `await-approval` and send the approval event.
+
+### Locally, against real inference
+
+```bash
+npx wrangler login
+npm run dev
+```
+
+`wrangler dev` runs the Worker, the Durable Object and the Workflow locally but
+sends inference to real Workers AI, so this spends from your daily allocation.
+
+### Deploying
+
+```bash
+npx wrangler login
+npx wrangler deploy
+```
+
+First deploy creates the Worker and claims your `*.workers.dev` subdomain. Then:
+
+```bash
+curl https://triageon.<your-subdomain>.workers.dev/api/health
+```
+
+**Cost.** Workers AI's free allocation is 10,000 Neurons/day, reset at 00:00 UTC.
+On the Workers **Free** plan, exceeding it makes further inference calls fail with
+an error rather than billing you. On Workers **Paid** you are charged past the
+allocation. This app needs no API token and no secret: Workers AI is reached
+through the `AI` binding.
+
+---
+
+## HTTP API
+
+The WebSocket is the real interface, but every step is reachable over HTTP so the
+whole flow can be driven with `curl`.
+
+| | |
+|---|---|
+| `GET /api/health` | `200 {ok, name}` |
+| `POST /api/incidents` | `{text}` → `201 {incidentId}` — opens an incident and starts the triage |
+| `GET /api/incidents/:id` | `200 {incident, events}`, or `404` |
+| `POST /api/incidents/:id/decision` | `{approved, reason?}` → `202`. `409` if the incident is not awaiting approval |
+| `WS /agents/incident-agent/:room` | the chat socket |
+
+Errors are always `{"error":{"code":"…","message":"…"}}`.
+
+---
+
+## What is stubbed, and what is not
+
+**`collect-signals` reads a seeded fixture, not a live signal source.** There is no
+Datadog, Sentry or PagerDuty integration here, and adding one is not interesting
+— it is an API client. Everything else is real: the Durable Object, its SQLite,
+the Workflow's durability and its human gate, the Workers AI calls, and the
+WebSocket.
+
+Also deliberately absent: authentication (any caller can reach the agent — see
+`src/index.ts` for where a check belongs), multi-tenancy, and voice input. The
+assignment allowed chat *or* voice; this is chat.
+
+---
+
+## Layout
+
+```
+src/
+  index.ts              Worker entry. Routing order is the whole behaviour.
+  shared/types.ts       Every cross-module type. One source of truth.
+  shared/schema.ts      The database, as DDL.
+  agent/                IncidentAgent — the Durable Object that owns an incident.
+  workflow/             TriageWorkflow — the six durable steps.
+  llm/                  The Workers AI seam and the prompts.
+  memory/               The incident store and recall, as pure functions.
+public/                 The chat page. No build step, no dependencies.
+tests/                  One file per module, plus the Worker shell's own smoke test.
+concord/contract.json   The build contract (below).
+DESIGN.md               Generated from the decision log.
+```
+
+---
+
+## How this was built
+
+The four components were built in parallel, and the risk in doing that is not that
+any one of them is wrong — it is that they each make a different reasonable
+choice about the boundary between them. One writes timestamps as ISO strings
+while another writes epoch integers. One calls the column `incident_id`, the
+other `incidentId`. Both are defensible, both pass their own tests, and the
+product is broken with nothing red anywhere.
+
+So the boundaries were decided and frozen before any implementation existed:
+53 decisions covering the state schema, the WebSocket envelope, the error shape,
+the step vocabulary, the id format and the naming. They live in
+[`concord/contract.json`](concord/contract.json), and `DESIGN.md` is generated
+from the resulting decision log rather than written by hand, so it cannot drift
+from what was actually enforced.
+
+Two of those decisions were superseded mid-build, on purpose and with a reason
+recorded — one of them because a custom error class does not survive a Durable
+Object RPC boundary, so the agent's refusal path had to become a returned union
+instead of a thrown error. `DESIGN.md` shows both, with the rationale.
+
+The gate that enforced this is [concord-engine](https://www.npmjs.com/package/concord-engine).
+
+### Where that worked, and where it didn't
+
+It worked for everything it was given. No module disagreed with another about a
+timestamp, a column name, a status value, an error body or a step name, and the
+four components integrated without a renegotiation.
+
+It did not catch the one real integration bug, and the reason is worth writing
+down. Two modules independently grew their own keyword logic, because the
+contract named *recall keywords* in one module's goal while listing
+*keyword extraction for recall* as an open question assigned to another. Each
+implementation was internally consistent and each had a green suite. One capped
+at eight terms and split on every character outside `[a-z0-9-]`; the other
+capped at ten and deliberately kept dots, so the terms that actually
+discriminate — `connection-pool`, `eu-west-1`, `api.example.com`, `v2.3` —
+survived intact. The result was a store that wrote `api.example.com` and then
+searched for `api`, `example`, `com`. Recall quietly returned less than it
+should have, and nothing was red.
+
+The gate compares decisions that have been *recorded*. Neither module recorded
+one here, so there was nothing to compare: the contradiction existed only in
+code. What found it was reading the two modules side by side at integration.
+What proved it was a probe test asserting that the two agreed, which failed on
+the caps and on the round trip before a line was changed.
+
+The fix was to make it one module at one layer, `src/shared/keywords.ts`, since
+writing a keyword and matching a keyword are the same decision and cannot live
+in two places. `tests/keywords.test.ts` now asserts the property that was
+violated: every string the normaliser produces tokenizes back to exactly
+itself. Consolidating also kept the better half of each implementation — the
+dot-preserving tokenizer from one, and the plural folding and digit-bearing
+short tokens (`s3`, `p1`) from the other, with a guard so `postgres` is not
+stemmed to `postgre`.
+
+Both modules' authors independently flagged the overlap in their own hand-offs,
+which is the part that generalises. The lesson is not that the gate failed. It
+is that a subject two modules can both implement needs one owner named before
+either starts, and that "who may decide this" and "who writes the code that
+does this" have to be the same answer.
+
+---
+
+## Notes on the Cloudflare APIs used
+
+Worth recording, because the docs and the shipped SDK had drifted while this was
+written:
+
+- `agents@0.35.0` exports `AgentWorkflow` from `agents/workflows` — a
+  `WorkflowEntrypoint` with a typed RPC stub back to the Agent that started it,
+  plus `waitForApproval()`, `reportProgress()` and `WorkflowRejectedError`. The
+  human-approval gate is a first-class SDK feature; none of the documentation
+  pages showed it.
+- `@cloudflare/vitest-pool-workers` has been renamed to
+  `@cloudflare/vitest-plugin` and no longer receives updates. The new package is
+  a Vite plugin (`cloudflareTest`), not a config wrapper, and it pins the
+  December runtime — which is why `compatibility_date` is `2026-12-01`. Raise
+  that date and the test runtime together, never alone, or the suite and
+  production stop sharing runtime semantics.
