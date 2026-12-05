@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark light" />
+    <title>triageon — incident console</title>
+    <meta
+      name="description"
+      content="An on-call incident console: triageon collects signals, recalls similar incidents, drafts a status update, and waits for a human to approve it."
+    />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">triageon</span>
+        <span class="brand-sub">incident console</span>
+      </div>
+      <!-- data-connection is set by init(); the text is the human label. -->
+      <span id="connection-status" class="pill" data-connection="connecting" role="status">
+        connecting
+      </span>
+    </header>
+
+    <!-- The bound error shape, rendered: code + human sentence. -->
+    <div id="error-banner" class="error-banner" role="alert" hidden></div>
+
+    <main class="console">
+      <!-- ------------------------------------------------------------- -->
+      <!-- Left: the incident and its timeline                           -->
+      <!-- ------------------------------------------------------------- -->
+      <section class="panel panel-timeline" aria-labelledby="timeline-heading">
+        <div class="panel-head">
+          <h1 id="timeline-heading" class="panel-title">Incident</h1>
+        </div>
+
+        <div id="incident-card" class="incident-card">
+          <p class="empty">
+            No incident open. Describe what is happening and triageon will open one, pull
+            signals, recall similar incidents and draft an update for you to approve.
+          </p>
+        </div>
+
+        <h2 class="subhead">Timeline</h2>
+        <ol id="timeline" class="timeline" aria-live="polite">
+          <li class="empty">Nothing yet. The timeline fills as the agent works.</li>
+        </ol>
+
+        <form id="report-form" class="composer" autocomplete="off">
+          <label class="visually-hidden" for="report-input">Describe the incident</label>
+          <textarea
+            id="report-input"
+            class="composer-input"
+            rows="2"
+            placeholder="p99 on checkout-api jumped to 4s after the 14:02 deploy…"
+          ></textarea>
+          <button id="report-submit" class="button button-primary" type="submit">
+            Report
+            <kbd class="kbd">⌘↩</kbd>
+          </button>
+        </form>
+      </section>
+
+      <!-- ------------------------------------------------------------- -->
+      <!-- Right: workflow progress and the human approval gate          -->
+      <!-- ------------------------------------------------------------- -->
+      <aside class="panel panel-workflow" aria-labelledby="workflow-heading">
+        <div class="panel-head">
+          <h2 id="workflow-heading" class="panel-title">Triage workflow</h2>
+          <span class="panel-note">6 steps</span>
+        </div>
+
+        <!--
+          All six bound workflow steps are in the markup from the first paint, so
+          the shape of the run is legible before a single progress frame arrives.
+          renderWorkflowSteps() in app.js re-emits exactly this structure.
+        -->
+        <ol id="workflow-steps" class="steps">
+          <li class="step" data-step="collect-signals" data-progress="pending">
+            <span class="step-index">1</span>
+            <span class="step-body"><span class="step-name">Collect signals</span></span>
+            <span class="step-state">pending</span>
+          </li>
+          <li class="step" data-step="recall-similar" data-progress="pending">
+            <span class="step-index">2</span>
+            <span class="step-body"><span class="step-name">Recall similar incidents</span></span>
+            <span class="step-state">pending</span>
+          </li>
+          <li class="step" data-step="draft-hypothesis" data-progress="pending">
+            <span class="step-index">3</span>
+            <span class="step-body"><span class="step-name">Draft hypothesis</span></span>
+            <span class="step-state">pending</span>
+          </li>
+          <li class="step" data-step="draft-update" data-progress="pending">
+            <span class="step-index">4</span>
+            <span class="step-body"><span class="step-name">Draft status update</span></span>
+            <span class="step-state">pending</span>
+          </li>
+          <li class="step" data-step="await-approval" data-progress="pending">
+            <span class="step-index">5</span>
+            <span class="step-body"><span class="step-name">Await human approval</span></span>
+            <span class="step-state">pending</span>
+          </li>
+          <li class="step" data-step="publish" data-progress="pending">
+            <span class="step-index">6</span>
+            <span class="step-body"><span class="step-name">Publish update</span></span>
+            <span class="step-state">pending</span>
+          </li>
+        </ol>
+
+        <!--
+          The approval gate. data-active flips to "true" only while the incident
+          is genuinely awaiting_approval; until then every control is disabled,
+          and a rejection with an empty reason is refused here rather than
+          becoming a 400 from the API.
+        -->
+        <section id="approval-panel" class="approval" data-active="false" aria-labelledby="approval-heading">
+          <h3 id="approval-heading" class="subhead">Human approval</h3>
+          <p class="approval-prompt">Idle until the agent has an update to approve.</p>
+
+          <label class="field-label" for="reject-reason">
+            Reason <span class="field-hint">(required to reject)</span>
+          </label>
+          <textarea
+            id="reject-reason"
+            class="approval-reason"
+            rows="2"
+            placeholder="Why this draft should not go out…"
+            disabled
+          ></textarea>
+
+          <div class="approval-actions">
+            <button id="approve-button" class="button button-approve" type="button" disabled>
+              Approve &amp; publish
+            </button>
+            <button id="reject-button" class="button button-reject" type="button" disabled>
+              Reject
+            </button>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!--
+      app.js is pure: importing it does nothing. This is the one call that is
+      allowed to touch the DOM, per the bound front-end purity decision.
+    -->
+    <script type="module">
+      import { init } from "/app.js";
+      init();
+    </script>
+  </body>
+</html>

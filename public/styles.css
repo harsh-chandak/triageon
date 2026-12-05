@@ -1,0 +1,536 @@
+/*
+ * triageon — incident console.
+ *
+ * No framework, no CDN, no external font. One palette expressed as custom
+ * properties, dark by default (an on-call page lives on a dark dashboard wall)
+ * with a light variant for anyone whose OS asks for one.
+ */
+
+:root {
+  /* Surfaces, back to front. */
+  --bg: #0b0e13;
+  --surface: #12161e;
+  --surface-2: #171c26;
+  --surface-3: #1e2531;
+  --line: #262e3b;
+  --line-soft: #1c232e;
+
+  /* Text. */
+  --text: #e6eaf2;
+  --text-dim: #9aa4b6;
+  --text-faint: #6a7484;
+
+  /* Accents. */
+  --accent: #5b9dff;
+  --accent-soft: #1c2d4a;
+  --ok: #3fbf7f;
+  --ok-soft: #12301f;
+  --warn: #e8b23c;
+  --warn-soft: #332611;
+  --danger: #ef5f6b;
+  --danger-soft: #361a1f;
+
+  --radius: 10px;
+  --radius-sm: 6px;
+  --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: #f5f6f8;
+    --surface: #ffffff;
+    --surface-2: #f7f8fa;
+    --surface-3: #eef0f4;
+    --line: #dce0e8;
+    --line-soft: #e8ebf0;
+
+    --text: #171a1f;
+    --text-dim: #5a6271;
+    --text-faint: #8b93a1;
+
+    --accent: #2f6fe0;
+    --accent-soft: #e4ecfb;
+    --ok: #1d8a56;
+    --ok-soft: #e1f3e9;
+    --warn: #9a6b06;
+    --warn-soft: #fbf0d9;
+    --danger: #c23543;
+    --danger-soft: #fae3e5;
+  }
+}
+
+* { box-sizing: border-box; }
+
+html { height: 100%; }
+body { height: 100%; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  display: flex;
+  flex-direction: column;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px; height: 1px;
+  padding: 0; margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mono { font-family: var(--mono); font-size: 0.85em; }
+
+/* ---------------------------------------------------------------- topbar */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.brand { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+
+.brand-mark {
+  width: 9px; height: 9px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  align-self: center;
+  flex: none;
+}
+
+.brand-name {
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.brand-sub {
+  color: var(--text-faint);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* The connection pill. */
+.pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  background: var(--surface-2);
+  white-space: nowrap;
+  transition: color 150ms ease, border-color 150ms ease, background 150ms ease;
+}
+.pill[data-connection="open"]       { color: var(--ok);     border-color: var(--ok);     background: var(--ok-soft); }
+.pill[data-connection="connecting"] { color: var(--warn);   border-color: var(--warn);   background: var(--warn-soft); }
+.pill[data-connection="closed"]     { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+
+/* ---------------------------------------------------------- error banner */
+
+.error-banner {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 10px 20px;
+  background: var(--danger-soft);
+  border-bottom: 1px solid var(--danger);
+  color: var(--text);
+}
+.error-banner[hidden] { display: none; }
+.error-code { color: var(--danger); font-weight: 600; }
+.error-message { color: var(--text-dim); }
+
+/* --------------------------------------------------------------- layout */
+
+.console {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  gap: 16px;
+  padding: 16px 20px 20px;
+  /* The left panel stretches so the timeline, not the page, is what scrolls.
+     The right panel stays at its content height. */
+  align-items: stretch;
+}
+
+.panel-workflow { align-self: start; }
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px;
+  min-width: 0;
+}
+
+.panel-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.panel-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.panel-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.panel-note { color: var(--text-faint); font-size: 11px; font-family: var(--mono); }
+
+.subhead {
+  margin: 4px 0 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.empty { color: var(--text-faint); margin: 0; }
+
+/* -------------------------------------------------------- incident card */
+
+.incident-card {
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+}
+
+.incident-meta { display: flex; gap: 8px; flex-wrap: wrap; }
+
+.badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
+  color: var(--text-dim);
+  background: var(--surface-3);
+}
+
+/* Severity is encoded, not just printed. */
+.badge[data-severity="sev1"] { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); font-weight: 650; }
+.badge[data-severity="sev2"] { color: var(--warn);   border-color: var(--warn);   background: var(--warn-soft); }
+.badge[data-severity="sev3"] { color: var(--text-dim); }
+
+/* So is status. */
+.badge[data-status="new"]               { color: var(--text-dim); }
+.badge[data-status="triaging"]          { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.badge[data-status="awaiting_approval"] { color: var(--warn);   border-color: var(--warn);   background: var(--warn-soft); font-weight: 650; }
+.badge[data-status="published"]         { color: var(--ok);     border-color: var(--ok);     background: var(--ok-soft); }
+.badge[data-status="rejected"]          { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+.badge[data-status="failed"]            { color: var(--danger); border-color: var(--danger); background: var(--danger-soft); }
+
+.incident-title {
+  margin: 10px 0 8px;
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
+.incident-facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 14px;
+  margin: 0;
+  font-size: 12px;
+}
+.incident-facts dt { color: var(--text-faint); }
+.incident-facts dd { margin: 0; color: var(--text-dim); overflow-wrap: anywhere; }
+
+/* ------------------------------------------------------------- timeline */
+
+.timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0 4px 0 0;
+  overflow-y: auto;
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.event {
+  border: 1px solid var(--line-soft);
+  border-left: 3px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 9px 12px;
+  transition: border-color 150ms ease;
+}
+
+.event-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.event-kind {
+  font-size: 10.5px;
+  font-weight: 650;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+}
+
+.event-time { font-family: var(--mono); font-size: 11px; color: var(--text-faint); }
+
+.event-body { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* Each bound event kind gets its own treatment, exhaustively. */
+.event[data-kind="human_message"]    { border-left-color: var(--accent); background: var(--accent-soft); }
+.event[data-kind="human_message"] .event-kind { color: var(--accent); }
+.event[data-kind="agent_message"]    { border-left-color: var(--line); }
+.event[data-kind="workflow_progress"]{ border-left-color: var(--line); background: transparent; }
+.event[data-kind="workflow_progress"] .event-body { color: var(--text-dim); }
+.event[data-kind="hypothesis"]       { border-left-color: var(--accent); }
+.event[data-kind="hypothesis"] .event-kind { color: var(--accent); }
+.event[data-kind="draft_update"]     { border-left-color: var(--warn); }
+.event[data-kind="draft_update"] .event-kind { color: var(--warn); }
+.event[data-kind="approval_decision"]{ border-left-color: var(--warn); background: var(--warn-soft); }
+.event[data-kind="approval_decision"] .event-kind { color: var(--warn); }
+.event[data-kind="published_update"] { border-left-color: var(--ok); background: var(--ok-soft); }
+.event[data-kind="published_update"] .event-kind { color: var(--ok); }
+.event[data-kind="error"]            { border-left-color: var(--danger); background: var(--danger-soft); }
+.event[data-kind="error"] .event-kind { color: var(--danger); }
+
+/* ------------------------------------------------------------- composer */
+
+.composer { display: flex; gap: 8px; align-items: stretch; }
+
+.composer-input,
+.approval-reason {
+  flex: 1;
+  min-width: 0;
+  font: inherit;
+  color: var(--text);
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 9px 11px;
+  resize: vertical;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.composer-input::placeholder,
+.approval-reason::placeholder { color: var(--text-faint); }
+.composer-input:focus-visible,
+.approval-reason:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+.approval-reason:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* -------------------------------------------------------------- buttons */
+
+.button {
+  font: inherit;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 8px 14px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  transition: background 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+.button:hover:not(:disabled) { border-color: var(--text-faint); }
+.button:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--accent-soft); border-color: var(--accent); }
+.button:disabled { opacity: 0.4; cursor: not-allowed; }
+
+.button-primary { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.button-approve { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+.button-reject  { background: var(--danger-soft); border-color: var(--danger); color: var(--danger); }
+
+.kbd {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--text-faint);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+/* ----------------------------------------------------------- step list */
+
+.panel-workflow { display: flex; flex-direction: column; gap: 14px; }
+
+.steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  counter-reset: none;
+}
+
+.step {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  transition: background 180ms ease, border-color 180ms ease, color 180ms ease;
+}
+
+.step-index {
+  width: 22px; height: 22px;
+  display: grid; place-items: center;
+  border-radius: 50%;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-faint);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.step-body { display: flex; flex-direction: column; min-width: 0; }
+.step-name { color: var(--text-dim); }
+.step-detail {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  overflow-wrap: anywhere;
+}
+
+.step-state {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-faint);
+  white-space: nowrap;
+}
+
+/* Progress lights the row up. */
+.step[data-progress="running"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.step[data-progress="running"] .step-name  { color: var(--text); font-weight: 600; }
+.step[data-progress="running"] .step-state { color: var(--accent); }
+.step[data-progress="running"] .step-index { color: var(--accent); border-color: var(--accent); }
+
+.step[data-progress="complete"] .step-name  { color: var(--text-dim); }
+.step[data-progress="complete"] .step-state { color: var(--ok); }
+.step[data-progress="complete"] .step-index {
+  color: var(--ok); border-color: var(--ok); background: var(--ok-soft);
+}
+
+.step[data-progress="failed"] {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+.step[data-progress="failed"] .step-name  { color: var(--text); }
+.step[data-progress="failed"] .step-state { color: var(--danger); }
+.step[data-progress="failed"] .step-index { color: var(--danger); border-color: var(--danger); }
+
+/*
+ * The step that is waiting on a human looks unlike every other state: it is
+ * the only row that is both highlighted and outlined in the approval colour.
+ */
+.step[data-awaiting="true"] {
+  background: var(--warn-soft);
+  border-color: var(--warn);
+  box-shadow: inset 3px 0 0 var(--warn);
+}
+.step[data-awaiting="true"] .step-name  { color: var(--text); font-weight: 650; }
+.step[data-awaiting="true"] .step-state { color: var(--warn); font-weight: 650; }
+.step[data-awaiting="true"] .step-index { color: var(--warn); border-color: var(--warn); background: transparent; }
+
+/* ------------------------------------------------------- approval gate */
+
+.approval {
+  border-top: 1px solid var(--line);
+  padding-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  opacity: 0.6;
+  transition: opacity 180ms ease;
+}
+.approval[data-active="true"] { opacity: 1; }
+
+.approval-prompt { margin: 0; color: var(--text-dim); font-size: 13px; }
+.approval[data-active="true"] .approval-prompt { color: var(--text); }
+
+.field-label { font-size: 11.5px; color: var(--text-faint); }
+.field-hint { color: var(--text-faint); opacity: 0.8; }
+
+.approval-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.approval-actions .button { flex: 1; justify-content: center; }
+
+/* --------------------------------------------------------- responsive */
+
+@media (max-width: 860px) {
+  body { height: auto; min-height: 100%; }
+
+  .console {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+    /* Stacked, the panels size to their content and the PAGE scrolls.
+       `.console` must stop being a height-constrained flex item here: left as
+       `flex: 1` inside a full-height body, the grid squeezes its first row
+       below the panel's content and the composer escapes over the panel
+       below it. */
+    align-items: start;
+    flex: none;
+  }
+  .panel-workflow { align-self: auto; }
+  .panel-timeline { min-height: auto; }
+  .timeline { max-height: 45vh; min-height: 80px; }
+}
+
+@media (max-width: 480px) {
+  .topbar { padding: 10px 12px; }
+  .brand-sub { display: none; }
+  .composer { flex-direction: column; }
+  .composer .button { justify-content: center; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition: none !important; }
+}
