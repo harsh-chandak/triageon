@@ -33,8 +33,15 @@ const MIN_TOKEN_LENGTH = 3;
  */
 const SHORT_BUT_SPECIFIC = /^(?=.*\d).{2,}$/;
 
-/** Tokens at least this long get their plural folded away. */
-const MIN_STEM_LENGTH = 5;
+/**
+ * Tokens at least this long get their plural folded away.
+ *
+ * Six, not five: at five this turned "redis" into "redi", which showed up in a
+ * live correlation note reading "shared keywords: redi, timeout". It still
+ * matched - both sides stem identically - but a keyword a human cannot
+ * recognise is a keyword they cannot check the agent's reasoning against.
+ */
+const MIN_STEM_LENGTH = 6;
 
 /**
  * Words that appear in a majority of incident reports. Recall is a LIKE match,

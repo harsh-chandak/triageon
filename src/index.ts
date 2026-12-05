@@ -15,10 +15,13 @@
  */
 import { getAgentByName, routeAgentRequest } from "agents";
 import { jsonError } from "./shared/types.js";
+import { COMMANDER_INSTANCE_NAME } from "./fleet/index.js";
+import type { IncidentCommander } from "./fleet/index.js";
 import type { IncidentAgent } from "./agent/incident-agent.js";
 
 export { IncidentAgent } from "./agent/incident-agent.js";
 export { TriageWorkflow } from "./workflow/triage-workflow.js";
+export { IncidentCommander } from "./fleet/index.js";
 
 /** One agent instance per chat room; the room holds the shared recall memory. */
 const roomOf = (url: URL): string => url.searchParams.get("room") ?? "default";
@@ -44,6 +47,17 @@ export default {
     const { pathname } = url;
 
     if (pathname.startsWith("/api/")) {
+      // GET /api/fleet -> 200. The commander's view across every room.
+      // Read-only and model-free, so a browser may poll it without spending
+      // anything, which is what makes the second agent visible at all.
+      if (pathname === "/api/fleet" && request.method === "GET") {
+        const commander = await getAgentByName<Env, IncidentCommander>(
+          env.IncidentCommander,
+          COMMANDER_INSTANCE_NAME
+        );
+        return Response.json(await commander.getFleetView());
+      }
+
       // GET /api/health -> 200
       if (pathname === "/api/health" && request.method === "GET") {
         return Response.json({ ok: true, name: "triageon" });

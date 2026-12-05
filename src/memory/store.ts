@@ -16,6 +16,7 @@
  * incident id, say) and swallowing it would leave the timeline silently short.
  */
 import type {
+  Severity,
   IncidentMemory,
   IncidentRow,
   IncidentStatus,
@@ -219,6 +220,22 @@ export const setWorkflowId = (
   sql`UPDATE incidents SET workflow_id = ${workflowId} WHERE id = ${incidentId}`;
 };
 
+/**
+ * Move an incident's severity. Separate from setStatus because escalation
+ * raises severity while the status deliberately stays `awaiting_approval` -
+ * the incident is still waiting on the same human, it is just louder now.
+ */
+export const setSeverity = (
+  sql: SqlTag,
+  incidentId: string,
+  severity: Severity,
+  updatedAt: number
+): void => {
+  sql`UPDATE incidents SET severity = ${severity}, updated_at = ${updatedAt}
+      WHERE id = ${incidentId}`;
+};
+
+
 // ---------------------------------------------------------------------------
 // Timeline
 // ---------------------------------------------------------------------------
@@ -354,6 +371,24 @@ export const RECALL_SLOTS = MAX_KEYWORDS;
  * template with a constant number of placeholders - no SQL is assembled from
  * a variable-length list. Unused slots get `NO_MATCH`, which contributes 0.
  */
+/**
+ * One remembered incident by id.
+ *
+ * Semantic recall returns a hit carrying only what fits in vector metadata, so
+ * a hit that belongs to this room is read back here at full fidelity rather
+ * than reconstructed. A hit from another room has no row here and the caller
+ * derives what it can - which is the honest answer, not a fabricated one.
+ */
+export const getMemory = (
+  sql: SqlTag,
+  incidentId: string
+): IncidentMemory | undefined => {
+  const [row] = sql<MemoryDbRow>`
+    SELECT incident_id, title, severity, keywords, resolution, created_at
+    FROM incident_memories WHERE incident_id = ${incidentId} LIMIT 1`;
+  return row ? toMemory(row) : undefined;
+};
+
 export const recallSimilar = (
   sql: SqlTag,
   keywords: string | readonly string[],

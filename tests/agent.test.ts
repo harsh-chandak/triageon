@@ -240,7 +240,12 @@ describe("opening an incident", () => {
     expect(only(h.frames, "incident-opened")).toHaveLength(1);
 
     const view = await viewOf(h, first.incidentId);
-    expect(view.events.map((e) => e.body)).toEqual([REPORT, "still happening"]);
+    // Filtered to the human's own messages. The timeline can also carry a
+    // correlation event from the incident commander, which is real behaviour
+    // and nothing to do with what this test is about.
+    expect(
+      view.events.filter((e) => e.kind === "human_message").map((e) => e.body)
+    ).toEqual([REPORT, "still happening"]);
   });
 
   it("serialises two reports that arrive at once into one incident", async () => {
@@ -330,9 +335,14 @@ describe("the JSON API, through the Worker", () => {
       `https://example.com/api/incidents/${body.incidentId}?room=http-open`
     );
     expect(read.status).toBe(200);
-    const view = (await read.json()) as { incident: { id: string }; events: unknown[] };
+    const view = (await read.json()) as {
+      incident: { id: string };
+      events: { kind: string }[];
+    };
     expect(view.incident.id).toBe(body.incidentId);
-    expect(view.events).toHaveLength(1);
+    // Exactly one human message. Other kinds (a commander correlation, say)
+    // may legitimately accompany it.
+    expect(view.events.filter((e) => e.kind === "human_message")).toHaveLength(1);
   });
 
   it("answers a decision on an incident that is not awaiting approval with 409 CONFLICT", async () => {
@@ -678,7 +688,7 @@ describe("the chat frames", () => {
     });
     // A stored progress row replays as the frame the live path used, not as a
     // timeline-event, so a reloaded page sees the same sequence.
-    expect(sent.map((f) => f.type)).toEqual([
+    expect(sent.map((f) => f.type).slice(0, 3)).toEqual([
       "incident-opened",
       "timeline-event",
       "workflow-progress"

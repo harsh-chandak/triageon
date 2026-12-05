@@ -65,7 +65,7 @@ import { UpstreamFailedError, isUpstreamFailed } from "../llm/errors.js";
 import { workersAiModel } from "../llm/model.js";
 import type { TriageModel } from "../llm/model.js";
 import { extractJsonObject, readString } from "../llm/parse.js";
-import { hypothesisPrompt, statusUpdatePrompt } from "../llm/prompts.js";
+import { statusUpdatePrompt } from "../llm/prompts.js";
 import type {
   IncidentMemory,
   IncidentView,
@@ -75,6 +75,10 @@ import type {
   WorkflowStepName
 } from "../shared/types.js";
 import { collectSeededSignals, signalLines } from "./seeded-signals.js";
+import { buildTools } from "../llm/tools.js";
+import type { SignalLookup, ToolContext } from "../llm/tools.js";
+import { runToolLoop, toolLoopPrompt } from "../llm/tool-loop.js";
+import { workersAiToolModel } from "../llm/tool-model.js";
 import type { CollectedSignals } from "./seeded-signals.js";
 
 // ---------------------------------------------------------------------------
@@ -90,6 +94,28 @@ import type { CollectedSignals } from "./seeded-signals.js";
  * or an invented seventh step a compile error instead of a step that silently
  * never matches its cache.
  */
+/**
+ * Which seeded signal lines answer which tool.
+ *
+ * The fixture's sources are the contract here, not the tool names: a tool asks
+ * about error rates, and the lines that answer that question are the ones
+ * whose `sample:` source says so. Keeping the mapping in one place means a new
+ * fixture source is routed here rather than in three call sites.
+ */
+const LOOKUP_SOURCES: Record<SignalLookup, readonly string[]> = {
+  "error-rate": ["error-rate", "exceptions"],
+  "queue-health": ["queue-depth", "consumer-health", "retries"],
+  "recent-deploys": ["deploys"]
+};
+
+const matchesLookup = (lookup: SignalLookup, line: string): boolean =>
+  LOOKUP_SOURCES[lookup].some((source) => line.includes(source));
+
+/** The `sample:` sources actually present, so an empty lookup can name them. */
+const sourcesOf = (lines: readonly string[]): string[] => [
+  ...new Set(lines.map((line) => line.split(" ")[0] ?? "").filter(Boolean))
+];
+
 const STEP = {
   signals: "collect-signals",
   recall: "recall-similar",
@@ -277,6 +303,9 @@ export class TriageWorkflow extends AgentWorkflow<
     // keep: this is the only `env.AI` reference in the unit, and the tests stub
     // whole steps so no test ever reaches it.
     const model: TriageModel = workersAiModel(this.env.AI);
+    // The tool-calling seam. Same discipline: the tests stub the steps these
+    // are used in, so neither is ever reached without an account.
+    const toolModel = workersAiToolModel(this.env.AI);
 
     // Exactly one step is ever in flight, so a single cursor is enough to tell
     // the agent which step failed. Tracking it this way rather than wrapping
@@ -364,19 +393,80 @@ export class TriageWorkflow extends AgentWorkflow<
             throw new NonRetryableError(`Incident ${incidentId} is not in room ${room}.`);
           }
 
-          const drafted = await model.complete({
-            ...hypothesisPrompt({ report, signals: lines, recalled }),
-            maxTokens: 400
+          // The investigation, as a tool loop rather than a single prompt.
+          //
+          // The six steps stay: this runs INSIDE one of them, so the loop
+          // inherits the step's durability and its cached result on retry,
+          // while the model gets to decide what to look at. Replacing the
+          // workflow with a free-running loop would have traded the hard part
+          // (surviving eviction, parking for a human) for the fashionable one.
+          const tools = buildTools({
+            // The fixture is already collected and frozen in step 1, so a tool
+            // call reads exactly the evidence the step was given. Looking it up
+            // again here would let a retry see different signals from the
+            // hypothesis that was written against them.
+            lookupSignals: (lookup: SignalLookup) => {
+              const observations = lines.filter((line) => matchesLookup(lookup, line));
+              // An empty answer has to say it is empty AND what does exist,
+              // or the model simply asks again. Observed live: a queue-backlog
+              // incident has no error-rate or deploy lines, so those two tools
+              // returned nothing and the model spent all four turns retrying
+              // them instead of reasoning about the queue signals it did have.
+              const note =
+                observations.length > 0
+                  ? signals.note
+                  : `${signals.note} No ${lookup} signals exist in bundle ` +
+                    `${signals.bundleId}; the sources it does carry are ` +
+                    `${sourcesOf(lines).join(", ")}. Asking again will return this same answer.`;
+              return { bundleId: signals.bundleId, note, observations };
+            },
+            searchPastIncidents: (query, max) =>
+              this.agent.recallSimilarForTriage(incidentId, query, max),
+            escalate: (request) =>
+              this.agent.applyToolEscalation(incidentId, request.to, request.reason)
+          } satisfies ToolContext);
+
+          // What recall found is put in front of the model unconditionally,
+          // not left to whether it chooses to call search_past_incidents. The
+          // tool lets it look for MORE; this makes sure the room's memory
+          // always reaches the hypothesis. Leaving it to the tool would mean
+          // recall silently did nothing on every triage where the model did
+          // not think to ask, which is indistinguishable from having no memory.
+          const prompt = toolLoopPrompt(report, tools);
+          const user =
+            recalled.length === 0
+              ? prompt.user
+              : `${prompt.user}\n\nAlready recalled from this room's own history ` +
+                `(precedent, not proof - say so if the current evidence disagrees):\n` +
+                recalled
+                  .map((m) => `  - [${m.severity}] ${m.title} - resolved by: ${m.resolution}`)
+                  .join("\n");
+
+          const investigation = await runToolLoop({
+            model: toolModel,
+            tools,
+            system: prompt.system,
+            user
           });
 
+          // One RPC for the whole batch, inside the step, so a retry replays a
+          // cached result instead of writing the calls a second time.
+          if (investigation.calls.length > 0) {
+            await this.agent.recordToolCalls(incidentId, investigation.calls);
+          }
+
+          // The loop's last turn is made with no tools offered, so what comes
+          // back is prose and not the JSON envelope the single-shot prompt used
+          // to ask for. Parsing it as JSON is what failed every triage on the
+          // first deploy of this change: the loop had done its job and the step
+          // threw on the shape. runToolLoop already refuses to return empty
+          // text, so there is nothing left to validate here.
           return {
             title: view.incident.title,
             severity: view.incident.severity,
-            hypothesis: requireString(
-              requireJson(drafted.text, "hypothesis"),
-              "hypothesis",
-              "hypothesis"
-            )
+            hypothesis: investigation.stoppedAtCap
+              ? `${investigation.text.trim()}\n\n(${investigation.note})`
+              : investigation.text.trim()
           };
         }
       );

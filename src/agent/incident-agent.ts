@@ -36,15 +36,25 @@ import {
   appendEvent,
   createTables,
   getIncident,
+  getMemory,
   listEvents,
   openIncident,
   recallSimilar,
   rememberIncident,
+  setSeverity,
   setStatus,
   setWorkflowId
 } from "../memory/store.js";
 import { extractKeywords } from "../shared/keywords.js";
-import { PROGRESS_STATUSES, WORKFLOW_STEPS, isIncidentStatus } from "../shared/types.js";
+import { ESCALATION_INTERVAL_MS, decideEscalation } from "../escalation/index.js";
+import { workersAiEmbedder } from "../llm/embeddings.js";
+import { resolveRecall, vectorizeRecall } from "../memory/semantic.js";
+import { COMMANDER_INSTANCE_NAME, unavailableVerdict } from "../fleet/index.js";
+import { getAgentByName } from "agents";
+import { PROGRESS_STATUSES, SEVERITIES, WORKFLOW_STEPS, isIncidentStatus } from "../shared/types.js";
+import type { Embedder, RecallHit, RecallIndex, Severity } from "../shared/types.js";
+import type { CorrelationVerdict, FleetReport } from "../shared/types.js";
+import type { IncidentCommander } from "../fleet/index.js";
 import type {
   DecisionResult,
   ErrorCode,
@@ -69,6 +79,21 @@ import type {
  * the class name, which is why no agentBinding option appears below.
  */
 const TRIAGE_WORKFLOW = "TRIAGE_WORKFLOW";
+
+/**
+ * The scheduled callback's name, as `schedule()` wants it: the method is looked
+ * up by string at run time, so renaming the method without changing this -- or
+ * the reverse -- silently breaks every watch already stored in SQLite. Declared
+ * once, and typed as a key of the class so a rename is a compile error.
+ */
+const ESCALATION_CALLBACK = "escalationTick" as keyof IncidentAgent;
+
+/** Tool arguments, short enough to read in a timeline row. */
+const summariseArgs = (args: Record<string, unknown>): string =>
+  Object.entries(args)
+    .map(([k, v]) => `${k}: ${typeof v === "string" ? v : JSON.stringify(v)}`)
+    .join(", ")
+    .slice(0, 120);
 
 /** An incident in one of these statuses is still the room's live incident. */
 const ACTIVE_STATUSES: readonly IncidentStatus[] = [
@@ -277,6 +302,10 @@ export class IncidentAgent extends Agent<Env> implements IncidentAgentRpc {
       }
     });
     this.append(incidentId, "human_message", report);
+
+    // The commander's first of two reports. Not awaited: correlation is useful,
+    // never required, and the human is waiting on the triage.
+    this.notifyCommander(row, extractKeywords(`${row.title} ${report}`));
     if (classifyFailure) {
       // Recorded, not swallowed: an incident sitting at sev3 because the model
       // was unreachable has to be distinguishable from one a model called sev3.
@@ -397,9 +426,199 @@ export class IncidentAgent extends Agent<Env> implements IncidentAgentRpc {
     report: string,
     limit: number
   ): Promise<IncidentMemory[]> {
-    // The incident being triaged is excluded, or every triage would recall
-    // itself as its own closest precedent.
-    return recallSimilar(this.db, report, incidentId, limit);
+    const resolution = await resolveRecall({
+      embedder: this.embedder(),
+      index: this.recallIndex(),
+      report,
+      excludeIncidentId: incidentId,
+      limit,
+      // The keyword scan is the floor, not a rival. It needs no network and no
+      // remote binding, so recall still works when the daily Workers AI
+      // allocation is spent - which on a free plan is an operating condition,
+      // not a hypothetical.
+      keywordRecall: (text, exclude, max) => recallSimilar(this.db, text, exclude, max)
+    });
+
+    if (resolution.error) {
+      this.append(
+        incidentId,
+        "error",
+        `Semantic recall unavailable, fell back to keyword recall: ${resolution.error}`,
+        { code: "UPSTREAM_FAILED" }
+      );
+    }
+
+    return resolution.hits.map((hit) => this.memoryForHit(hit));
+  }
+
+  /**
+   * A recall hit as a full memory.
+   *
+   * A hit carries only what fits in vector metadata, so one belonging to this
+   * room is read back from SQLite at full fidelity. Vectorize is a single index
+   * for the whole deployment while a Durable Object's database is not, so a hit
+   * can legitimately come from another room and have no row here; its keywords
+   * are then derived from what the hit does carry, and createdAt is 0 - a
+   * sentinel meaning "not this room's to know", never a fabricated timestamp.
+   */
+  private memoryForHit(hit: RecallHit): IncidentMemory {
+    const local = getMemory(this.db, hit.incidentId);
+    if (local) return local;
+    return {
+      incidentId: hit.incidentId,
+      title: hit.title,
+      severity: hit.severity,
+      keywords: extractKeywords(`${hit.title} ${hit.resolution}`),
+      resolution: hit.resolution,
+      createdAt: 0
+    };
+  }
+
+  /**
+   * Apply an escalation the model asked for through the escalate_severity tool.
+   *
+   * Workflow-facing, not part of IncidentAgentRpc. It climbs the same ladder
+   * the timer does and refuses to go down: a tool that could lower severity
+   * would let a model talk an incident quieter, which is the one direction
+   * nobody should be able to take without a person.
+   */
+  async applyToolEscalation(
+    incidentId: string,
+    to: Severity,
+    reason: string
+  ): Promise<{ ok: boolean; severity: Severity; detail: string }> {
+    const incident = getIncident(this.db, incidentId);
+    if (!incident) {
+      return { ok: false, severity: "sev3", detail: `No incident ${incidentId}.` };
+    }
+
+    // SEVERITIES is ordered most-severe-first, so a lower index is louder.
+    const current = SEVERITIES.indexOf(incident.severity);
+    const target = SEVERITIES.indexOf(to);
+    if (target === -1) {
+      return { ok: false, severity: incident.severity, detail: `${to} is not a severity.` };
+    }
+    if (target >= current) {
+      return {
+        ok: false,
+        severity: incident.severity,
+        detail: `Already ${incident.severity}; escalation only raises severity.`
+      };
+    }
+
+    setSeverity(this.db, incidentId, to, Date.now());
+    this.append(incidentId, "approval_decision", `Escalated to ${to}: ${reason}`, {
+      escalatedTo: to,
+      bySystem: "tool"
+    });
+    this.publish({
+      type: "status-changed",
+      data: { incidentId, status: incident.status, severity: to }
+    });
+    return { ok: true, severity: to, detail: `Severity raised to ${to}.` };
+  }
+
+  /**
+   * Record what the model chose to call while investigating.
+   *
+   * Workflow-facing. Written from the workflow rather than inferred here
+   * because only the loop knows which calls actually ran; kept to one RPC for
+   * the whole batch so a step retry replays one cached result, not N writes.
+   */
+  async recordToolCalls(
+    incidentId: string,
+    calls: readonly { name: string; arguments: Record<string, unknown>; result: string; ok: boolean }[]
+  ): Promise<void> {
+    for (const call of calls) {
+      this.append(incidentId, "tool_call", `${call.name}(${summariseArgs(call.arguments)})`, {
+        tool: call.name,
+        // Flat, and `arguments` spelled in full: the console reads these keys
+        // directly to render the call as name + key=value pairs + an outcome
+        // pill. Nesting them under a sub-object would degrade that row to
+        // plain text without failing anything.
+        arguments: call.arguments,
+        ok: call.ok,
+        // Capped because a tool result is model-facing and can be long; the
+        // row must not be able to set its own height.
+        result: call.result.slice(0, 600)
+      });
+    }
+  }
+
+  /** Test seam, same discipline as model(): nothing else reaches env.AI. */
+  protected embedder(): Embedder {
+    return workersAiEmbedder(this.env.AI);
+  }
+
+  /** Test seam: Vectorize is remote-only, so no test may reach the real one. */
+  protected recallIndex(): RecallIndex {
+    return vectorizeRecall(this.env.VECTORIZE, { room: this.name });
+  }
+
+  /**
+   * Tell the commander. Called twice per incident - on open and on a terminal
+   * status - and deliberately never awaited by the triage.
+   *
+   * The commander is a correlation aid, not a dependency. Making a room's
+   * triage wait on a second Durable Object would turn one agent's bad day into
+   * every room's bad day, which is the opposite of what a supervisor is for, so
+   * an unreachable commander is recorded as `unavailable` and the triage
+   * carries on.
+   */
+  private async reportToCommander(incident: IncidentRow, keywords: string): Promise<void> {
+    const report: FleetReport = {
+      incidentId: incident.id,
+      room: this.name,
+      title: incident.title,
+      severity: incident.severity,
+      status: incident.status,
+      keywords,
+      openedAt: incident.createdAt
+    };
+
+    let verdict: CorrelationVerdict;
+    let unreachable: string | undefined;
+    try {
+      const commander = await getAgentByName<Env, IncidentCommander>(
+        this.env.IncidentCommander,
+        COMMANDER_INSTANCE_NAME
+      );
+      verdict = await commander.reportIncident(report);
+    } catch (cause) {
+      // The commander writes its own wording for this outcome so the room does
+      // not invent a fourth voice; the cause is appended, because "unreachable"
+      // without a reason is not something anyone can act on.
+      unreachable = cause instanceof Error ? cause.message : String(cause);
+      verdict = unavailableVerdict();
+    }
+
+    if (unreachable) {
+      this.append(incident.id, "error", `${verdict.note} (${unreachable})`, {
+        code: "UPSTREAM_FAILED"
+      });
+      return;
+    }
+
+    // Only worth a timeline entry when it says something. "Nothing related" is
+    // the normal case and would be noise during an incident.
+    if (verdict.correlated || verdict.relatedIncidentIds.length > 0) {
+      this.append(incident.id, "correlation", verdict.note, {
+        parentId: verdict.parentId ?? null,
+        relatedIncidentIds: verdict.relatedIncidentIds
+      });
+    }
+  }
+
+  /** Fire-and-forget wrapper: a reporting failure must never fail a triage. */
+  private notifyCommander(incident: IncidentRow, keywords: string): void {
+    void this.reportToCommander(incident, keywords).catch((cause: unknown) => {
+      this.append(
+        incident.id,
+        "error",
+        `Fleet report failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { code: "UPSTREAM_FAILED" }
+      );
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -730,6 +949,141 @@ export class IncidentAgent extends Agent<Env> implements IncidentAgentRpc {
   private changeStatus(incidentId: string, status: IncidentStatus): void {
     setStatus(this.db, incidentId, status, Date.now());
     this.publish({ type: "status-changed", data: { incidentId, status } });
+
+    // The approval gate is the only state that waits on a person, so it is the
+    // only one worth watching. Doing it here rather than at each call site
+    // means no future status change can forget to disarm the watch.
+    // A terminal status is the commander's second and last report: it is how an
+    // incident leaves the open set that correlation is drawn over.
+    if (TERMINAL_STATUSES.includes(status)) {
+      const incident = getIncident(this.db, incidentId);
+      if (incident) {
+        this.notifyCommander(incident, getMemory(this.db, incidentId)?.keywords ?? "");
+      }
+    }
+
+    const watch =
+      status === "awaiting_approval"
+        ? this.armEscalationWatch(incidentId)
+        : this.disarmEscalationWatch(incidentId);
+
+    // Deliberately not awaited: every caller of changeStatus is synchronous and
+    // a schedule write must not sit in front of a broadcast. A failure is
+    // recorded rather than thrown - a broken timer must not fail an incident a
+    // human can still answer by hand.
+    void watch.catch((cause: unknown) => {
+      this.append(
+        incidentId,
+        "error",
+        `Escalation watch failed: ${cause instanceof Error ? cause.message : String(cause)}`,
+        { code: "UPSTREAM_FAILED" }
+      );
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // The escalation watch
+  //
+  // A human gate that nobody answers is its own outage, so an incident left in
+  // `awaiting_approval` climbs the severity ladder on a timer. The policy lives
+  // in src/escalation as pure functions; everything here is the effects it asks
+  // for. Schedules are stored in the Agent's SQLite and survive eviction, so a
+  // watch outlives the Durable Object going idle.
+  // -------------------------------------------------------------------------
+
+  /** Start watching. `entered_at` is written once and never moved. */
+  private async armEscalationWatch(incidentId: string): Promise<void> {
+    const [existing] = this.db<{ entered_at: number }>`
+      SELECT entered_at FROM incident_watches WHERE incident_id = ${incidentId}`;
+    // Already watching. Re-arming would reset the clock and forgive the wait,
+    // which is how an incident sits unanswered forever while looking watched.
+    if (existing) return;
+
+    const now = Date.now();
+    const schedule = await this.schedule(
+      Math.ceil(ESCALATION_INTERVAL_MS / 1000),
+      ESCALATION_CALLBACK,
+      { incidentId }
+    );
+    this.db`
+      INSERT INTO incident_watches (incident_id, entered_at, escalations, schedule_id)
+      VALUES (${incidentId}, ${now}, 0, ${schedule.id})
+      ON CONFLICT (incident_id) DO UPDATE SET schedule_id = excluded.schedule_id`;
+  }
+
+  /** Stop watching, and cancel the pending tick rather than let it fire and no-op. */
+  private async disarmEscalationWatch(incidentId: string): Promise<void> {
+    const [row] = this.db<{ schedule_id: string | null }>`
+      SELECT schedule_id FROM incident_watches WHERE incident_id = ${incidentId}`;
+    if (!row) return;
+    this.db`DELETE FROM incident_watches WHERE incident_id = ${incidentId}`;
+    if (row.schedule_id) await this.cancelSchedule(row.schedule_id);
+  }
+
+  /**
+   * One tick of the watch. Named as a string by `schedule()`, so renaming this
+   * method silently breaks every schedule already stored in SQLite.
+   */
+  private async escalationTick(payload: { incidentId: string }): Promise<void> {
+    const { incidentId } = payload;
+    const [watch] = this.db<{ entered_at: number; escalations: number }>`
+      SELECT entered_at, escalations FROM incident_watches
+      WHERE incident_id = ${incidentId}`;
+    // Disarmed while this tick was in flight - a human answered in time.
+    if (!watch) return;
+
+    const incident = getIncident(this.db, incidentId);
+    if (!incident) {
+      await this.disarmEscalationWatch(incidentId);
+      return;
+    }
+
+    const decision = decideEscalation({
+      status: incident.status,
+      severity: incident.severity,
+      // Measured from entry, never from the last escalation, so a tick delayed
+      // by eviction still sees the whole debt.
+      elapsedMs: Date.now() - watch.entered_at,
+      escalations: watch.escalations
+    });
+
+    if (decision.action === "stop") {
+      await this.disarmEscalationWatch(incidentId);
+      return;
+    }
+
+    if (decision.action === "wait") {
+      // Round up: a timer firing a few milliseconds early reads as `wait`
+      // again and would push the escalation out by a whole interval.
+      await this.rearmEscalationWatch(incidentId, Math.ceil(decision.checkAgainInMs / 1000));
+      return;
+    }
+
+    setSeverity(this.db, incidentId, decision.nextSeverity, Date.now());
+    this.db`UPDATE incident_watches SET escalations = ${decision.escalationNumber}
+            WHERE incident_id = ${incidentId}`;
+    this.append(incidentId, "approval_decision", decision.reason, {
+      escalatedTo: decision.nextSeverity,
+      escalationNumber: decision.escalationNumber,
+      automated: true
+    });
+    // Status has not moved - it is still waiting on the same human - but the
+    // number they read first has.
+    this.publish({
+      type: "status-changed",
+      data: { incidentId, status: incident.status, severity: decision.nextSeverity }
+    });
+    await this.rearmEscalationWatch(incidentId, Math.ceil(ESCALATION_INTERVAL_MS / 1000));
+  }
+
+  private async rearmEscalationWatch(incidentId: string, delaySeconds: number): Promise<void> {
+    const schedule = await this.schedule(
+      Math.max(1, delaySeconds),
+      ESCALATION_CALLBACK,
+      { incidentId }
+    );
+    this.db`UPDATE incident_watches SET schedule_id = ${schedule.id}
+            WHERE incident_id = ${incidentId}`;
   }
 
   /** The frame a stored event is replayed as, or undefined to skip it. */
