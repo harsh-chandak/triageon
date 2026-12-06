@@ -189,6 +189,27 @@ const asTriageProgress = (value: unknown): TriageProgress | undefined => {
   return { step: value.step, status: value.status, detail };
 };
 
+/**
+ * The steps whose finished text earns a timeline card of its own, and the kind
+ * each becomes.
+ *
+ * `hypothesis` and `draft_update` were in TIMELINE_EVENT_KINDS and labelled in
+ * the console from the first commit, and nothing ever emitted them. The two
+ * drafts existed only as the `detail` of a `workflow_progress` edge, which the
+ * console routes to the step rail - a fixed-width column roughly 200px across.
+ * A 1,500-character hypothesis rendered there is a ribbon taller than the
+ * viewport, sitting beside a timeline that is 1,000px wide and empty, because
+ * the one thing worth reading was never given to it. These two kinds are the
+ * fix that was designed and not wired.
+ *
+ * Only `complete` edges promote, and only when they carry text: a `running`
+ * edge has nothing to say yet and a `failed` one is already an `error` event.
+ */
+const PROMOTED_STEPS: Partial<Record<WorkflowStepName, TimelineEventKind>> = {
+  "draft-hypothesis": "hypothesis",
+  "draft-update": "draft_update"
+};
+
 /** The two-key envelope, before its `type` has been checked against the set. */
 type UnknownFrame = { type: string; data: Record<string, unknown> };
 
@@ -767,9 +788,36 @@ export class IncidentAgent extends Agent<Env> implements IncidentAgentRpc {
       data: { incidentId, workflowId, step, status, detail }
     });
 
+    // Give the two drafts a card in the timeline, where there is room to read
+    // them. See PROMOTED_STEPS for why this is a fix and not a feature.
+    //
+    // Guarded on the kind already being present, because a resumed Workflow
+    // instance replays its cached steps and re-reports every edge it already
+    // reported. That is ordinary Workflows behaviour, not a fault, and an
+    // unguarded append would post the hypothesis twice for one triage.
+    const promoted = PROMOTED_STEPS[step];
+    if (promoted && status === "complete" && detail && !this.hasEvent(incidentId, promoted)) {
+      this.append(incidentId, promoted, detail, { step, workflowId });
+    }
+
     if (step === "await-approval" && status === "running") {
       this.changeStatus(incidentId, "awaiting_approval");
     }
+  }
+
+  /**
+   * Has this incident already got an event of this kind?
+   *
+   * Raw SQL rather than filtering `listEvents`, because this runs on every
+   * progress edge and a replayed instance reports a dozen of them in one
+   * burst; reading the whole timeline each time to answer a yes/no would make
+   * the guard cost more than the thing it guards.
+   */
+  private hasEvent(incidentId: string, kind: TimelineEventKind): boolean {
+    const [row] = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM incident_events
+      WHERE incident_id = ${incidentId} AND kind = ${kind}`;
+    return (row?.n ?? 0) > 0;
   }
 
   /**

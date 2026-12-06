@@ -733,3 +733,102 @@ describe("the recall RPC the workflow calls", () => {
     await expect(h.stub.recallSimilarForTriage(incidentId, REPORT, 5)).resolves.toEqual([]);
   });
 });
+
+// ---------------------------------------------------------------------------
+
+/**
+ * The two kinds the console was built to draw and nothing ever sent.
+ *
+ * `hypothesis` and `draft_update` were declared in TIMELINE_EVENT_KINDS and
+ * labelled in the UI from the first commit. Nothing emitted them, so the only
+ * copy of either draft was the `detail` of a `workflow_progress` edge, which
+ * the console routes to the step rail - a column about 200px wide. The result
+ * was a 1,500-character hypothesis rendered as a ribbon taller than the
+ * viewport beside a timeline that was 1,000px wide and empty.
+ *
+ * These tests pin the promotion, and pin the guard that keeps a replayed
+ * Workflow instance from posting the same draft twice.
+ */
+describe("promoting the two drafts into the timeline", () => {
+  const HYPOTHESIS = "[sev2] Orders Kafka consumer lag\nThe consumer group is rebalancing repeatedly.";
+  const DRAFT = "Some orders are delayed. Our team is working on it.";
+
+  const kinds = (view: IncidentView, kind: string) =>
+    view.events.filter((e) => e.kind === kind);
+
+  it("gives a completed hypothesis a timeline card of its own", async () => {
+    const h = await room("promote-hypothesis", {
+      replies: [classification("Orders Kafka consumer lag", "sev2")]
+    });
+    const { incidentId } = await h.inside((agent) => agent.openIncidentFromText(REPORT));
+
+    await h.inside((agent) =>
+      progress(agent, "wf-test", "draft-hypothesis", "complete", HYPOTHESIS)
+    );
+
+    const promoted = kinds(await viewOf(h, incidentId), "hypothesis");
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]!.body).toBe(HYPOTHESIS);
+    expect(promoted[0]!.meta).toMatchObject({ step: "draft-hypothesis", workflowId: "wf-test" });
+  });
+
+  it("gives a completed status draft one too", async () => {
+    const h = await room("promote-draft", {
+      replies: [classification("Orders Kafka consumer lag", "sev2")]
+    });
+    const { incidentId } = await h.inside((agent) => agent.openIncidentFromText(REPORT));
+
+    await h.inside((agent) => progress(agent, "wf-test", "draft-update", "complete", DRAFT));
+
+    const promoted = kinds(await viewOf(h, incidentId), "draft_update");
+    expect(promoted).toHaveLength(1);
+    expect(promoted[0]!.body).toBe(DRAFT);
+  });
+
+  /**
+   * The one that matters in production. A Workflow instance that is resumed
+   * replays its cached steps and re-reports every edge it already reported -
+   * ordinary behaviour, not a fault. Unguarded, the hypothesis appears twice
+   * for one triage, and the timeline claims the agent drafted it twice.
+   */
+  it("does not post the draft again when the instance replays its steps", async () => {
+    const h = await room("promote-replay", {
+      replies: [classification("Orders Kafka consumer lag", "sev2")]
+    });
+    const { incidentId } = await h.inside((agent) => agent.openIncidentFromText(REPORT));
+
+    await h.inside(async (agent) => {
+      await progress(agent, "wf-test", "draft-hypothesis", "complete", HYPOTHESIS);
+      await progress(agent, "wf-test", "draft-update", "complete", DRAFT);
+      // The replay: every edge again, in order, as the runtime re-reports them.
+      await progress(agent, "wf-test", "draft-hypothesis", "complete", HYPOTHESIS);
+      await progress(agent, "wf-test", "draft-update", "complete", DRAFT);
+    });
+
+    const view = await viewOf(h, incidentId);
+    expect(kinds(view, "hypothesis")).toHaveLength(1);
+    expect(kinds(view, "draft_update")).toHaveLength(1);
+    // The progress events themselves are NOT deduped: the rail keys them by
+    // step and overwrites, and the stored edges are the instance's real
+    // history. Only the promoted cards are once-per-incident.
+    expect(kinds(view, "workflow_progress").length).toBeGreaterThan(2);
+  });
+
+  it("promotes nothing from a running edge, or a complete one with no text", async () => {
+    const h = await room("promote-nothing", {
+      replies: [classification("Orders Kafka consumer lag", "sev2")]
+    });
+    const { incidentId } = await h.inside((agent) => agent.openIncidentFromText(REPORT));
+
+    await h.inside(async (agent) => {
+      await progress(agent, "wf-test", "draft-hypothesis", "running", "thinking...");
+      await progress(agent, "wf-test", "draft-update", "complete");
+      // A step that is not one of the two is never promoted, whatever it says.
+      await progress(agent, "wf-test", "collect-signals", "complete", "three signals");
+    });
+
+    const view = await viewOf(h, incidentId);
+    expect(kinds(view, "hypothesis")).toHaveLength(0);
+    expect(kinds(view, "draft_update")).toHaveLength(0);
+  });
+});
