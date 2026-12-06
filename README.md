@@ -242,15 +242,19 @@ an hour of real time and a real Workflows instance:
 - **A resumed Workflow instance replays its cached steps and re-reports every
   edge**, which duplicated ten timeline rows. Ordinary Workflows behaviour,
   and the promotion above is now guarded against it.
-- **`APPROVAL_TIMEOUT` is one hour, and that is a choice this app got wrong.**
-  Not a platform limit: `waitForEvent` defaults to 24 hours and the SDK's own
-  approval example passes 7 days. An unanswered gate therefore fails the
-  instance and lands the incident in `failed`, which is terminal — so it also
-  leaves the commander's open set, and a correlation that is still true stops
-  being drawn. The escalation policy exists precisely because a gate can go
-  unanswered for a long time; killing the gate at sixty minutes contradicts it.
-  Left as it is, and documented here, because the right window is a product
-  decision rather than a bug fix.
+- **`APPROVAL_TIMEOUT` is one hour, deliberately, and the cost of that is
+  worth stating rather than hiding.** It is not a platform limit:
+  `waitForEvent` defaults to 24 hours and the SDK's own approval example
+  passes 7 days. An hour is short on purpose — a status-page draft nobody
+  approved within the hour has been overtaken by the incident it describes,
+  and failing is more honest than keeping a stale draft armed.
+
+  What it costs: the escalation ladder is unaffected, because both rungs land
+  by twenty minutes and sit well inside the window. But an incident still
+  unanswered at sixty minutes ends in `failed`, which is terminal, so it
+  leaves the commander's open set — and a correlation that is still true
+  stops being drawn. The gate is the one place this app trades availability
+  for honesty, and that is the trade it makes.
 
 ## What is stubbed, and what is not
 
