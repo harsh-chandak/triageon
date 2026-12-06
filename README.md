@@ -226,6 +226,32 @@ were invisible because the test doubles were *better behaved than reality*: a
 scripted model always returns a string, always answers, and never asks the same
 question twice.
 
+### A fifth, found by leaving an incident alone for an hour
+
+The escalation watch fired as designed — `inc_mxannsim_27af` sat at the gate
+and escalated sev2 to sev1 at 10.2 minutes, unattended. Letting it then sit
+turned up three more things no test could have caught, because all three need
+an hour of real time and a real Workflows instance:
+
+- **Three of the ten declared timeline kinds were never emitted.**
+  `hypothesis` and `draft_update` were in the type, labelled in the console and
+  renderable, and nothing wrote them, so the two longest pieces of text the app
+  produces survived only as step detail in a 206px rail while the 1,039px
+  timeline beside it sat empty. The symptom was read as a CSS problem and was
+  not one.
+- **A resumed Workflow instance replays its cached steps and re-reports every
+  edge**, which duplicated ten timeline rows. Ordinary Workflows behaviour,
+  and the promotion above is now guarded against it.
+- **`APPROVAL_TIMEOUT` is one hour, and that is a choice this app got wrong.**
+  Not a platform limit: `waitForEvent` defaults to 24 hours and the SDK's own
+  approval example passes 7 days. An unanswered gate therefore fails the
+  instance and lands the incident in `failed`, which is terminal — so it also
+  leaves the commander's open set, and a correlation that is still true stops
+  being drawn. The escalation policy exists precisely because a gate can go
+  unanswered for a long time; killing the gate at sixty minutes contradicts it.
+  Left as it is, and documented here, because the right window is a product
+  decision rather than a bug fix.
+
 ## What is stubbed, and what is not
 
 **`collect-signals` reads a seeded fixture, not a live signal source.** There is no
