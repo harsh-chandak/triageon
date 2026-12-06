@@ -17,6 +17,7 @@ export {
   WATCHED_STATUS,
   decideEscalation,
   escalationsEarned,
-  higherSeverity
+  higherSeverity,
+  reachableEscalations
 } from "./policy.js";
 export type { EscalationDecision, EscalationInput } from "./policy.js";

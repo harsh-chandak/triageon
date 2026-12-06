@@ -438,3 +438,70 @@ describe("purity, which is the acceptance criterion", () => {
     ).toMatchObject({ action: "escalate", escalationNumber: 2 });
   });
 });
+
+/**
+ * The cap the message names must be a cap the ladder can actually reach.
+ *
+ * MAX_ESCALATIONS is two, but an incident opened at sev2 has exactly one rung
+ * above it, so the second escalation is unreachable for it. The reason string
+ * is what an on-call reads at 3am to decide whether another escalation is
+ * coming; "escalation 1 of 2" on a sev2 incident promises one that never will.
+ */
+describe("the cap the reason sentence names", () => {
+  it("counts rungs, not just the counter, so a sev2 incident is told 1 of 1", () => {
+    const decision = decideEscalation({
+      status: "awaiting_approval",
+      severity: "sev2",
+      elapsedMs: ESCALATION_INTERVAL_MS,
+      escalations: 0
+    });
+
+    expect(decision.action).toBe("escalate");
+    expect(decision).toMatchObject({ nextSeverity: "sev1", escalationNumber: 1 });
+    if (decision.action !== "escalate") throw new Error("unreachable");
+    expect(decision.reason).toContain("escalation 1 of 1");
+    expect(decision.reason).not.toContain("of 2");
+  });
+
+  it("still says 1 of 2 from sev3, where both escalations are reachable", () => {
+    const decision = decideEscalation({
+      status: "awaiting_approval",
+      severity: "sev3",
+      elapsedMs: ESCALATION_INTERVAL_MS,
+      escalations: 0
+    });
+
+    if (decision.action !== "escalate") throw new Error("expected an escalation");
+    expect(decision.reason).toContain("escalation 1 of 2");
+  });
+
+  it("says 2 of 2 on the second, climbing from sev3 through sev2", () => {
+    const decision = decideEscalation({
+      status: "awaiting_approval",
+      severity: "sev2",
+      elapsedMs: ESCALATION_INTERVAL_MS * 2,
+      escalations: 1
+    });
+
+    if (decision.action !== "escalate") throw new Error("expected an escalation");
+    expect(decision.reason).toContain("escalation 2 of 2");
+  });
+
+  it("never names a cap below the escalation it is announcing", () => {
+    for (const severity of SEVERITIES) {
+      for (let escalations = 0; escalations < MAX_ESCALATIONS; escalations += 1) {
+        const decision = decideEscalation({
+          status: "awaiting_approval",
+          severity,
+          elapsedMs: ESCALATION_INTERVAL_MS * (escalations + 1),
+          escalations
+        });
+        if (decision.action !== "escalate") continue;
+        const match = /escalation (\d+) of (\d+)/.exec(decision.reason);
+        expect(match).not.toBeNull();
+        const [, nth, cap] = match as RegExpExecArray;
+        expect(Number(cap)).toBeGreaterThanOrEqual(Number(nth));
+      }
+    }
+  });
+});

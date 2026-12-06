@@ -220,7 +220,7 @@ export const decideEscalation = (input: EscalationInput): EscalationDecision => 
       action: "escalate",
       nextSeverity: next,
       escalationNumber,
-      reason: `No approval after ${wholeMinutes(elapsedMs)} minutes at the gate; escalating ${severity} to ${next} (escalation ${escalationNumber} of ${MAX_ESCALATIONS}).`
+      reason: `No approval after ${wholeMinutes(elapsedMs)} minutes at the gate; escalating ${severity} to ${next} (escalation ${escalationNumber} of ${reachableEscalations(severity, escalations)}).`
     };
   }
 
@@ -235,6 +235,26 @@ export const decideEscalation = (input: EscalationInput): EscalationDecision => 
     reason: `${wholeMinutes(elapsedMs)} minutes at the gate without an answer; the next escalation is due in ${ceilMinutes(checkAgainInMs)} minute${ceilMinutes(checkAgainInMs) === 1 ? "" : "s"}.`
   };
 };
+
+/**
+ * How many escalations this incident can actually receive in total, counting
+ * the ones it has already had.
+ *
+ * Not `MAX_ESCALATIONS`. The counter cap and the severity ceiling are two
+ * different limits and the smaller one wins, which for anything opened at the
+ * second-loudest severity is the ceiling: one rung up is the top, so the cap
+ * of two is unreachable. Printing it anyway produced "escalation 1 of 2" on an
+ * incident that would never see a second - a promise the ladder cannot keep,
+ * made in the one sentence an on-call reads at 3am to decide whether it is
+ * worth waiting for the next one. `SEVERITIES` is ordered most severe first,
+ * so the number of rungs above a severity is simply its index.
+ */
+export const reachableEscalations = (
+  severity: Severity,
+  alreadyEscalated: number
+): number =>
+  alreadyEscalated +
+  Math.min(MAX_ESCALATIONS - alreadyEscalated, SEVERITIES.indexOf(severity));
 
 // ---------------------------------------------------------------------------
 // Input hygiene
