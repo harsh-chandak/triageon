@@ -164,7 +164,20 @@ body {
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  /* The rail is proportional, not fixed.
+     At a fixed 360px it was the narrowest column on the page while holding the
+     longest text on the page: on a 1470px window the step text measured 206px
+     across, so a step detail wrapped into a column narrower than a phone while
+     the timeline beside it ran to 1039px. A share of the width, floored so it
+     never starves and capped so it never becomes a second reading column,
+     keeps the two in proportion at every size instead of only at the one the
+     360px was chosen for. */
+  grid-template-columns: minmax(0, 1fr) clamp(340px, 34%, 560px);
+  /* Past this the timeline is wider than anyone reads comfortably, so the
+     console stops growing and centres instead. */
+  max-width: 1760px;
+  width: 100%;
+  margin-inline: auto;
   gap: 16px;
   padding: 16px 20px 20px;
   /* The left panel stretches so the timeline, not the page, is what scrolls.
@@ -426,7 +439,10 @@ body {
 .step {
   display: grid;
   grid-template-columns: 22px minmax(0, 1fr) auto;
-  align-items: center;
+  /* Top, not centre. Centred, a one-line COMPLETE floats halfway down a tall
+     row - on the incident that prompted this it sat 180px below the step name
+     it labels, reading as a label for the paragraph it happened to be beside. */
+  align-items: start;
   gap: 10px;
   padding: 9px 10px;
   border: 1px solid transparent;

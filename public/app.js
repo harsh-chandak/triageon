@@ -501,12 +501,34 @@ export function humanMessage(text) {
 // Render helpers - all of these RETURN strings. None of them touch the DOM.
 // ---------------------------------------------------------------------------
 
+/**
+ * Steps whose full text now has a card of its own in the timeline.
+ *
+ * The rail is a status column: which step, and is it done. It is the narrowest
+ * column on the page, and when it also carried the drafts it became the
+ * longest - a 1,000-character hypothesis set in a 200px measure, beside an
+ * empty timeline. The server now emits `hypothesis` and `draft_update` events,
+ * so the text has a wide home and the rail can go back to being a rail.
+ *
+ * Only these two are shortened. `collect-signals` keeps its full detail here,
+ * because the signal bundle has no card anywhere else and clipping it would
+ * lose it from the UI rather than move it.
+ */
+const STEPS_WITH_A_CARD = new Set(["draft-hypothesis", "draft-update"]);
+
+/** How much of a drafted step's text the rail shows before the card takes over. */
+const RAIL_DETAIL_LIMIT = 110;
+
 /** The six-row progress list. Always six rows, in bound order, from frame one. */
 export function renderWorkflowSteps(state) {
   const awaiting = isAwaitingApproval(state);
   return WORKFLOW_STEPS.map((step, i) => {
     const { status, detail } = state.steps[step];
     const isGate = step === "await-approval" && awaiting;
+    const shown =
+      detail && STEPS_WITH_A_CARD.has(step)
+        ? truncate(collapseWhitespace(detail), RAIL_DETAIL_LIMIT)
+        : detail;
     return [
       `<li class="step" data-step="${escapeHtml(step)}" data-progress="${escapeHtml(status)}"`,
       isGate ? ' data-awaiting="true"' : "",
@@ -514,7 +536,7 @@ export function renderWorkflowSteps(state) {
       `<span class="step-index">${i + 1}</span>`,
       `<span class="step-body">`,
       `<span class="step-name">${escapeHtml(STEP_LABELS[step])}</span>`,
-      detail ? `<span class="step-detail">${escapeHtml(detail)}</span>` : "",
+      shown ? `<span class="step-detail">${escapeHtml(shown)}</span>` : "",
       `</span>`,
       `<span class="step-state">${escapeHtml(isGate ? "needs you" : status)}</span>`,
       "</li>"
@@ -1254,7 +1276,8 @@ export function renderApprovalPrompt(state) {
   const status = state.incident ? state.incident.status : null;
   if (status === "published") return "Published. Nothing left to decide.";
   if (status === "rejected") return "Rejected. The draft was not published.";
-  if (status === "failed") return "This triage failed before it reached the approval gate.";
+  if (status === "failed")
+    return "This triage failed. If it timed out at the gate, the draft was never published.";
   return "Idle until the agent has an update to approve.";
 }
 
